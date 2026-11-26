@@ -22,8 +22,8 @@ GROUP_BY_RESOLUTION = False
 STANDARD_MKV_RESOLUTIONS = {"360p", "480p", "720p", "1080p"}
 
 MAX_AGE_DAYS = int(os.getenv("MAX_AGE_DAYS", "7"))
-MAX_PAGES = int(os.getenv("MAX_PAGES", "10"))
-MAX_FILES_PER_RUN = int(os.getenv("MAX_FILES_PER_RUN", "30"))
+MAX_PAGES = int(os.getenv("MAX_PAGES", "15"))
+MAX_FILES_PER_RUN = int(os.getenv("MAX_FILES_PER_RUN", "60"))
 WIB = timezone(timedelta(hours=7))
 
 LOCAL_HISTORY_FILE = "download_history.json"
@@ -116,18 +116,24 @@ def parse_is_within_days(date_text: str, max_days: int = MAX_AGE_DAYS):
             dt = datetime.fromisoformat(clean.replace("z", "+00:00"))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=WIB)
-            return (now - dt) < timedelta(days=max_days)
+            return (now - dt) <= timedelta(days=max_days)
         except ValueError:
             pass
 
     if any(k in clean for k in ("baru saja", "just now", "detik", "second", "menit", "minute", "jam", "hour", "today", "hari ini")):
         return True
     if any(k in clean for k in ("kemarin", "yesterday")):
-        return max_days > 1
+        return max_days >= 1
+
     day_match = re.search(r"(\d+)\s*(hari|days?|d)\b", clean)
     if day_match:
-        return int(day_match.group(1)) < max_days
-    if re.search(r"\b(minggu|week|bulan|month|tahun|year)\b", clean):
+        return int(day_match.group(1)) <= max_days
+
+    week_match = re.search(r"(\d+)\s*(minggu|weeks?|w)\b", clean)
+    if week_match:
+        return (int(week_match.group(1)) * 7) <= max_days
+
+    if re.search(r"\b(bulan|month|tahun|year)\b", clean):
         return False
     return None
 
@@ -261,7 +267,7 @@ async def scrape_all_recent_episodes(page) -> list[dict]:
 
         next_btn = page.locator("a.next, a.nextpostslink, .pagination a[rel='next'], a#nextpagination").first
         next_url = await next_btn.get_attribute("href") if await next_btn.count() > 0 else f"{BASE_LATEST_URL}page/{page_num + 1}/"
-        await asyncio.sleep(random.uniform(1.5, 2.5))
+        await asyncio.sleep(random.uniform(1.0, 2.0))
 
     return episodes
 
@@ -311,6 +317,7 @@ async def main():
     history = pull_history()
     stats = {"UPLOADED": 0, "SKIPPED": 0, "FAILED": 0}
     stop_batch = False
+    history_dirty = False
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
@@ -323,7 +330,7 @@ async def main():
 
         try:
             episodes = await scrape_all_recent_episodes(page)
-            print(f"[INFO] Ditemukan {len(episodes)} episode (< {MAX_AGE_DAYS} hari).")
+            print(f"[INFO] Ditemukan {len(episodes)} episode (<= {MAX_AGE_DAYS} hari).")
 
             for ep in episodes:
                 if stop_batch or stats["UPLOADED"] >= MAX_FILES_PER_RUN:
@@ -340,6 +347,7 @@ async def main():
                     continue
 
                 failed_in_ep = 0
+                ep_dirty = False
                 for res, pd_url in pd_links.items():
                     if stats["UPLOADED"] >= MAX_FILES_PER_RUN:
                         print(f"[INFO] Mencapai batas MAX_FILES_PER_RUN ({MAX_FILES_PER_RUN}), lanjut di jadwal berikutnya.")
@@ -351,7 +359,8 @@ async def main():
                         stats[status] += 1
                         if entry:
                             history[f"{ep['url']}|{res}"] = entry
-                            push_history(history)
+                            ep_dirty = True
+                            history_dirty = True
                     except subprocess.CalledProcessError as e:
                         err_msg = (e.stderr or "").lower()
                         print(f"    [{res}] [RCLONE ERROR] {e.stderr[:250]}")
@@ -366,12 +375,22 @@ async def main():
                         failed_in_ep += 1
                         stats["FAILED"] += 1
 
-                    await asyncio.sleep(random.uniform(1.0, 2.0))
+                    await asyncio.sleep(random.uniform(0.8, 1.5))
 
                 if not stop_batch and failed_in_ep == 0 and STANDARD_MKV_RESOLUTIONS.issubset(set(pd_links.keys())):
                     history[complete_key] = {"completed_at": datetime.now(WIB).isoformat(timespec="seconds")}
+                    ep_dirty = True
+                    history_dirty = True
+
+                if ep_dirty:
                     push_history(history)
+                    history_dirty = False
         finally:
+            if history_dirty:
+                try:
+                    push_history(history)
+                except Exception as e:
+                    print(f"[WARN] Gagal push_history di blok finally: {e}")
             await browser.close()
 
     print(f"\n=== SELESAI === Uploaded: {stats['UPLOADED']} | Skipped: {stats['SKIPPED']} | Failed: {stats['FAILED']}")
