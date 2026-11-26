@@ -23,7 +23,7 @@ STANDARD_MKV_RESOLUTIONS = {"360p", "480p", "720p", "1080p"}
 
 MAX_AGE_DAYS = int(os.getenv("MAX_AGE_DAYS", "7"))
 MAX_PAGES = int(os.getenv("MAX_PAGES", "10"))
-MAX_FILES_PER_RUN = int(os.getenv("MAX_FILES_PER_RUN", "12"))
+MAX_FILES_PER_RUN = int(os.getenv("MAX_FILES_PER_RUN", "30"))
 WIB = timezone(timedelta(hours=7))
 
 LOCAL_HISTORY_FILE = "download_history.json"
