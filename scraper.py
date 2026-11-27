@@ -25,6 +25,7 @@ MAX_AGE_DAYS = int(os.getenv("MAX_AGE_DAYS", "90"))
 MAX_PAGES = int(os.getenv("MAX_PAGES", "80"))
 MAX_FILES_PER_RUN = int(os.getenv("MAX_FILES_PER_RUN", "60"))
 MAX_CONSECUTIVE_OLD_PAGES = int(os.getenv("MAX_CONSECUTIVE_OLD_PAGES", "2"))
+MAX_CONSECUTIVE_EMPTY_PAGES = int(os.getenv("MAX_CONSECUTIVE_EMPTY_PAGES", "2"))
 WIB = timezone(timedelta(hours=7))
 
 LOCAL_HISTORY_FILE = "download_history.json"
@@ -109,6 +110,7 @@ def parse_is_within_days(date_text: str, max_days: int = MAX_AGE_DAYS):
     if not date_text:
         return None
     clean = date_text.strip().lower()
+    clean = re.sub(r"^released\s+on\s*:\s*", "", clean, flags=re.I).strip()
     now = datetime.now(WIB)
 
     iso_match = re.search(r"\d{4}-\d{2}-\d{2}(?:[t ]\d{2}:\d{2}:\d{2})?", clean)
@@ -217,42 +219,175 @@ def download_and_rclone_upload(pixeldrain_url: str, ep: dict, resolution: str, h
             os.remove(tmp_path)
 
 
+async def extract_cards_from_page(page) -> tuple[list[dict], str]:
+    # Strategi 1: deteksi kartu grid/list yang memuat info "Released on:" atau "Episode"
+    raw_items = await page.evaluate(
+        """() => {
+            const ignoredHref = (href) => {
+                if (!href) return true;
+                const h = href.trim().toLowerCase();
+                if (!h || h.startsWith("#") || h.startsWith("javascript:")) return true;
+                if (h.includes("/anime-terbaru") || h.includes("/page/") || h.includes("/jadwal") || h.includes("/bookmark") || h.includes("/list-anime")) return true;
+                return false;
+            };
+
+            const candidates = [];
+            const seenCards = new Set();
+            const anchors = Array.from(document.querySelectorAll("a[href]"));
+
+            for (const a of anchors) {
+                const href = a.getAttribute("href") || "";
+                if (ignoredHref(href)) continue;
+
+                let card = a.closest("article, li, .animposx, .dtla, .bx, .item, .post, .grid-item");
+                if (!card) {
+                    let p = a.parentElement;
+                    for (let step = 0; step < 4 && p; step++) {
+                        const txt = (p.innerText || "").trim();
+                        if (/released\s+on\s*:/i.test(txt) && /episode/i.test(txt)) {
+                            card = p;
+                            break;
+                        }
+                        p = p.parentElement;
+                    }
+                }
+                if (!card || seenCards.has(card)) continue;
+
+                const cardText = (card.innerText || "").trim();
+                if (!cardText) continue;
+                const hasEp = /\b(?:episode|eps?\.?\s*\d+|ova|oad|special|movie)\b/i.test(cardText) || /episode[-_]\d+/i.test(href);
+                if (!hasEp) continue;
+
+                seenCards.add(card);
+                const titleEl = card.querySelector("h2 a, h3 a, .entry-title a, .tt a, .title a, a[title]");
+                const rawTitle = ((titleEl ? (titleEl.innerText || titleEl.getAttribute("title")) : (a.getAttribute("title") || a.innerText)) || "").trim();
+                const linkHref = (titleEl ? titleEl.getAttribute("href") : href) || href;
+
+                candidates.push({
+                    title: rawTitle,
+                    raw_url: linkHref,
+                    card_text: cardText
+                });
+            }
+            return candidates;
+        }"""
+    )
+    if raw_items:
+        return raw_items, "smart-card-detector"
+
+    # Strategi 2: fallback selector klasik
+    fallback_loc = page.locator("div.post-show ul li, article.animpost, div.animposx")
+    cnt = await fallback_loc.count()
+    fallback_items = []
+    for i in range(cnt):
+        el = fallback_loc.nth(i)
+        a = el.locator("h2.entry-title a, .dtla h2 a, a[href]").first
+        if await a.count() == 0:
+            continue
+        href = await a.get_attribute("href") or ""
+        title = ((await a.inner_text()).strip() or (await a.get_attribute("title") or "")).strip()
+        txt = (await el.inner_text()).strip()
+        if href and txt:
+            fallback_items.append({"title": title, "raw_url": href, "card_text": txt})
+    return fallback_items, "fallback-locator"
+
+
+async def resolve_next_page_url(page, current_page_num: int) -> str:
+    next_href = await page.evaluate(
+        """() => {
+            const selectors = [
+                "a.next",
+                "a.nextpostslink",
+                ".pagination a[rel='next']",
+                ".pagination a:has-text('»')",
+                "a:has-text('»')",
+                ".wp-pagenavi a.nextpostslink"
+            ];
+            for (const sel of selectors) {
+                try {
+                    const el = document.querySelector(sel);
+                    if (el && el.getAttribute("href")) {
+                        return el.getAttribute("href");
+                    }
+                } catch (e) {}
+            }
+            const allLinks = Array.from(document.querySelectorAll("a[href*='/anime-terbaru/page/']"));
+            for (const a of allLinks) {
+                const t = (a.innerText || "").trim();
+                if (t === "»" || t === ">" || t.toLowerCase() === "next") {
+                    const h = a.getAttribute("href");
+                    if (h) return h;
+                }
+            }
+            return "";
+        }"""
+    )
+    if next_href:
+        if next_href.startswith("/"):
+            return f"https://v2.samehadaku.how{next_href}"
+        return next_href
+    return f"{BASE_LATEST_URL}page/{current_page_num + 1}/"
+
+
 async def scrape_all_recent_episodes(page) -> list[dict]:
     episodes, seen_urls = [], set()
     next_url = BASE_LATEST_URL
     consecutive_old_pages = 0
+    consecutive_empty_pages = 0
 
     for page_num in range(1, MAX_PAGES + 1):
         if not next_url:
             break
         print(f"[SCAN] Halaman {page_num}: {next_url}")
-        await page.goto(next_url, wait_until="domcontentloaded", timeout=60000)
-        await page.wait_for_timeout(1500)
+        try:
+            await page.goto(next_url, wait_until="domcontentloaded", timeout=60000)
+        except Exception as e:
+            print(f"[WARN] Gagal membuka halaman {page_num} ({next_url}): {e}")
+            consecutive_empty_pages += 1
+            if consecutive_empty_pages >= MAX_CONSECUTIVE_EMPTY_PAGES:
+                break
+            next_url = f"{BASE_LATEST_URL}page/{page_num + 1}/"
+            continue
 
-        cards = page.locator("div.post-show ul li, article.animpost")
-        count = await cards.count()
+        await page.wait_for_timeout(1800)
+        try:
+            await page.evaluate("window.scrollTo(0, document.body.scrollHeight * 0.45)")
+            await page.wait_for_timeout(700)
+        except Exception:
+            pass
+
+        items, mode = await extract_cards_from_page(page)
+        count = len(items)
         if count == 0:
-            print(f"[INFO] Halaman {page_num} kosong. Scan selesai.")
-            break
+            consecutive_empty_pages += 1
+            page_title = await page.title()
+            snippet = re.sub(r"\s+", " ", (await page.locator("body").inner_text())[:200]).strip()
+            print(f"[INFO] Halaman {page_num} kosong ({consecutive_empty_pages}/{MAX_CONSECUTIVE_EMPTY_PAGES}). Title='{page_title}' | Snippet='{snippet}'")
+            if consecutive_empty_pages >= MAX_CONSECUTIVE_EMPTY_PAGES:
+                break
+            next_url = f"{BASE_LATEST_URL}page/{page_num + 1}/"
+            await asyncio.sleep(random.uniform(1.0, 1.8))
+            continue
+
+        consecutive_empty_pages = 0
+        print(f"[DEBUG] Halaman {page_num}: {count} item via '{mode}'.")
 
         old_items = 0
-        kept_on_page = 0
-        for i in range(count):
-            card = cards.nth(i)
-            link_el = card.locator("h2.entry-title a, .dtla h2 a, a[title]").first
-            if await link_el.count() == 0:
-                continue
-            raw_url = await link_el.get_attribute("href")
-            title = (await link_el.inner_text()).strip() or (await link_el.get_attribute("title") or "")
+        for item in items:
+            raw_url = item["raw_url"]
+            title = item["title"]
+            card_text = item["card_text"]
             if not raw_url:
                 continue
+
+            if raw_url.startswith("/"):
+                raw_url = f"https://v2.samehadaku.how{raw_url}"
             ep_url = normalize_url(raw_url)
             if ep_url in seen_urls:
                 continue
 
-            card_text = await card.inner_text()
             release_line = next(
-                (ln.strip() for ln in card_text.splitlines() if re.search(r"(released|yang lalu|ago|hari|jam|menit|minggu|bulan|202\d)", ln, re.I)),
+                (ln.strip() for ln in card_text.splitlines() if re.search(r"(released\s+on|yang lalu|ago|hari|jam|menit|minggu|bulan|202\d)", ln, re.I)),
                 "",
             )
             is_recent = parse_is_within_days(release_line, MAX_AGE_DAYS)
@@ -261,7 +396,6 @@ async def scrape_all_recent_episodes(page) -> list[dict]:
                 continue
 
             seen_urls.add(ep_url)
-            kept_on_page += 1
             episodes.append({
                 "anime_name": extract_anime_name(title),
                 "episode_folder": extract_episode_folder(ep_url, card_text, title),
@@ -281,12 +415,7 @@ async def scrape_all_recent_episodes(page) -> list[dict]:
         else:
             consecutive_old_pages = 0
 
-        if kept_on_page == 0 and old_items == 0 and page_num > 1:
-            print(f"[INFO] Tidak ada item baru di halaman {page_num}. Stop scan.")
-            break
-
-        next_btn = page.locator("a.next, a.nextpostslink, .pagination a[rel='next'], a#nextpagination").first
-        next_url = await next_btn.get_attribute("href") if await next_btn.count() > 0 else f"{BASE_LATEST_URL}page/{page_num + 1}/"
+        next_url = await resolve_next_page_url(page, page_num)
         await asyncio.sleep(random.uniform(0.8, 1.6))
 
     return episodes
@@ -363,58 +492,4 @@ async def main():
 
                 print(f"\n[PROCESS] {ep['anime_name']} | {ep['episode_folder']}")
                 pd_links, is_expired = await extract_all_mkv_pixeldrain_links(page, ep)
-                if is_expired or not pd_links:
-                    continue
-
-                failed_in_ep = 0
-                ep_dirty = False
-                for res, pd_url in pd_links.items():
-                    if stats["UPLOADED"] >= MAX_FILES_PER_RUN:
-                        print(f"[INFO] Mencapai batas MAX_FILES_PER_RUN ({MAX_FILES_PER_RUN}), lanjut di jadwal berikutnya.")
-                        break
-                    try:
-                        status, entry = await asyncio.to_thread(
-                            download_and_rclone_upload, pd_url, ep, res, history
-                        )
-                        stats[status] += 1
-                        if entry:
-                            history[f"{ep['url']}|{res}"] = entry
-                            ep_dirty = True
-                            history_dirty = True
-                    except subprocess.CalledProcessError as e:
-                        err_msg = (e.stderr or "").lower()
-                        print(f"    [{res}] [RCLONE ERROR] {e.stderr[:250]}")
-                        failed_in_ep += 1
-                        stats["FAILED"] += 1
-                        if "storagequotaexceeded" in err_msg:
-                            print("[CRITICAL] Kapasitas Google Drive penuh! Menghentikan job.")
-                            stop_batch = True
-                            break
-                    except Exception as e:
-                        print(f"    [{res}] [ERROR] {e}")
-                        failed_in_ep += 1
-                        stats["FAILED"] += 1
-
-                    await asyncio.sleep(random.uniform(0.8, 1.5))
-
-                if not stop_batch and failed_in_ep == 0 and STANDARD_MKV_RESOLUTIONS.issubset(set(pd_links.keys())):
-                    history[complete_key] = {"completed_at": datetime.now(WIB).isoformat(timespec="seconds")}
-                    ep_dirty = True
-                    history_dirty = True
-
-                if ep_dirty:
-                    push_history(history)
-                    history_dirty = False
-        finally:
-            if history_dirty:
-                try:
-                    push_history(history)
-                except Exception as e:
-                    print(f"[WARN] Gagal push_history di blok finally: {e}")
-            await browser.close()
-
-    print(f"\n=== SELESAI === Uploaded: {stats['UPLOADED']} | Skipped: {stats['SKIPPED']} | Failed: {stats['FAILED']}")
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+                if is_expired 
