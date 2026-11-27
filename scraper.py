@@ -21,8 +21,8 @@ RCLONE_REMOTE = os.getenv("RCLONE_REMOTE", "gdrive:Anime_MKV")
 GROUP_BY_RESOLUTION = False
 STANDARD_MKV_RESOLUTIONS = {"360p", "480p", "720p", "1080p"}
 
-MAX_AGE_DAYS = int(os.getenv("MAX_AGE_DAYS", "7"))
-MAX_PAGES = int(os.getenv("MAX_PAGES", "15"))
+MAX_AGE_DAYS = int(os.getenv("MAX_AGE_DAYS", "90"))
+MAX_PAGES = int(os.getenv("MAX_PAGES", "80"))
 MAX_FILES_PER_RUN = int(os.getenv("MAX_FILES_PER_RUN", "60"))
 WIB = timezone(timedelta(hours=7))
 
@@ -133,7 +133,13 @@ def parse_is_within_days(date_text: str, max_days: int = MAX_AGE_DAYS):
     if week_match:
         return (int(week_match.group(1)) * 7) <= max_days
 
-    if re.search(r"\b(bulan|month|tahun|year)\b", clean):
+    month_match = re.search(r"(\d+)\s*(bulan|months?|mo)\b", clean)
+    if month_match:
+        return (int(month_match.group(1)) * 30) <= max_days
+    if re.search(r"\b(sebulan|a month)\b", clean):
+        return 30 <= max_days
+
+    if re.search(r"\b(tahun|years?)\b", clean):
         return False
     return None
 
@@ -242,7 +248,7 @@ async def scrape_all_recent_episodes(page) -> list[dict]:
 
             card_text = await card.inner_text()
             release_line = next(
-                (ln.strip() for ln in card_text.splitlines() if re.search(r"(released|yang lalu|ago|hari|jam|menit|minggu|202\d)", ln, re.I)),
+                (ln.strip() for ln in card_text.splitlines() if re.search(r"(released|yang lalu|ago|hari|jam|menit|minggu|bulan|202\d)", ln, re.I)),
                 "",
             )
             is_recent = parse_is_within_days(release_line, MAX_AGE_DAYS)
