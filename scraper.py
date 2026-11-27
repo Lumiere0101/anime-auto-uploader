@@ -220,7 +220,6 @@ def download_and_rclone_upload(pixeldrain_url: str, ep: dict, resolution: str, h
 
 
 async def extract_cards_from_page(page) -> tuple[list[dict], str]:
-    # Strategi 1: deteksi kartu grid/list yang memuat info "Released on:" atau "Episode"
     raw_items = await page.evaluate(
         """() => {
             const ignoredHref = (href) => {
@@ -275,7 +274,6 @@ async def extract_cards_from_page(page) -> tuple[list[dict], str]:
     if raw_items:
         return raw_items, "smart-card-detector"
 
-    # Strategi 2: fallback selector klasik
     fallback_loc = page.locator("div.post-show ul li, article.animpost, div.animposx")
     cnt = await fallback_loc.count()
     fallback_items = []
@@ -492,4 +490,58 @@ async def main():
 
                 print(f"\n[PROCESS] {ep['anime_name']} | {ep['episode_folder']}")
                 pd_links, is_expired = await extract_all_mkv_pixeldrain_links(page, ep)
-                if is_expired 
+                if is_expired or not pd_links:
+                    continue
+
+                failed_in_ep = 0
+                ep_dirty = False
+                for res, pd_url in pd_links.items():
+                    if stats["UPLOADED"] >= MAX_FILES_PER_RUN:
+                        print(f"[INFO] Mencapai batas MAX_FILES_PER_RUN ({MAX_FILES_PER_RUN}), lanjut di jadwal berikutnya.")
+                        break
+                    try:
+                        status, entry = await asyncio.to_thread(
+                            download_and_rclone_upload, pd_url, ep, res, history
+                        )
+                        stats[status] += 1
+                        if entry:
+                            history[f"{ep['url']}|{res}"] = entry
+                            ep_dirty = True
+                            history_dirty = True
+                    except subprocess.CalledProcessError as e:
+                        err_msg = (e.stderr or "").lower()
+                        print(f"    [{res}] [RCLONE ERROR] {e.stderr[:250]}")
+                        failed_in_ep += 1
+                        stats["FAILED"] += 1
+                        if "storagequotaexceeded" in err_msg:
+                            print("[CRITICAL] Kapasitas Google Drive penuh! Menghentikan job.")
+                            stop_batch = True
+                            break
+                    except Exception as e:
+                        print(f"    [{res}] [ERROR] {e}")
+                        failed_in_ep += 1
+                        stats["FAILED"] += 1
+
+                    await asyncio.sleep(random.uniform(0.8, 1.5))
+
+                if not stop_batch and failed_in_ep == 0 and STANDARD_MKV_RESOLUTIONS.issubset(set(pd_links.keys())):
+                    history[complete_key] = {"completed_at": datetime.now(WIB).isoformat(timespec="seconds")}
+                    ep_dirty = True
+                    history_dirty = True
+
+                if ep_dirty:
+                    push_history(history)
+                    history_dirty = False
+        finally:
+            if history_dirty:
+                try:
+                    push_history(history)
+                except Exception as e:
+                    print(f"[WARN] Gagal push_history di blok finally: {e}")
+            await browser.close()
+
+    print(f"\n=== SELESAI === Uploaded: {stats['UPLOADED']} | Skipped: {stats['SKIPPED']} | Failed: {stats['FAILED']}")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
