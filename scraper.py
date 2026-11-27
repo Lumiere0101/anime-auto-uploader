@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import os
 import random
@@ -16,13 +17,15 @@ except ImportError:
     async def stealth_async(page):
         await Stealth().apply_stealth_async(page)
 
-BASE_LATEST_URL = "https://v2.samehadaku.how/anime-terbaru/"
+BASE_SITE_URL = "https://v2.samehadaku.how"
+BASE_LATEST_URL = f"{BASE_SITE_URL}/anime-terbaru/"
 RCLONE_REMOTE = os.getenv("RCLONE_REMOTE", "gdrive:Anime_MKV")
 GROUP_BY_RESOLUTION = False
 STANDARD_MKV_RESOLUTIONS = {"360p", "480p", "720p", "1080p"}
 
 MAX_AGE_DAYS = int(os.getenv("MAX_AGE_DAYS", "90"))
 MAX_PAGES = int(os.getenv("MAX_PAGES", "80"))
+MAX_WP_PAGES = int(os.getenv("MAX_WP_PAGES", "15"))
 MAX_FILES_PER_RUN = int(os.getenv("MAX_FILES_PER_RUN", "60"))
 MAX_CONSECUTIVE_OLD_PAGES = int(os.getenv("MAX_CONSECUTIVE_OLD_PAGES", "2"))
 MAX_CONSECUTIVE_EMPTY_PAGES = int(os.getenv("MAX_CONSECUTIVE_EMPTY_PAGES", "2"))
@@ -67,7 +70,7 @@ def sanitize_folder_name(name: str) -> str:
 
 
 def extract_anime_name(raw_title: str) -> str:
-    name = raw_title.strip()
+    name = html.unescape(raw_title).strip()
     name = re.sub(r"\b(?:episode|eps?\.?)\s*\d+.*$", "", name, flags=re.I)
     name = re.sub(r"\b(?:subtitle\s+indonesia|sub\s+indo|end|tamat)\b.*$", "", name, flags=re.I)
     name = re.sub(r"[\-\|:]+\s*$", "", name)
@@ -146,6 +149,108 @@ def parse_is_within_days(date_text: str, max_days: int = MAX_AGE_DAYS):
     if re.search(r"\b(tahun|years?)\b", clean):
         return False
     return None
+
+
+def extract_pixeldrain_from_html(html_content: str) -> dict[str, str]:
+    """Ekstrak link Pixeldrain MKV langsung dari HTML content WP API (tanpa Playwright)."""
+    if not html_content or "pixeldrain" not in html_content.lower():
+        return {}
+
+    links = {}
+    li_blocks = re.findall(r"<li[^>]*>(.*?)</li>", html_content, flags=re.I | re.S)
+    for idx, block in enumerate(li_blocks):
+        if "pixeldrain" not in block.lower():
+            continue
+        plain_text = re.sub(r"<[^>]+>", " ", block)
+        res_match = re.search(r"(?<!\d)(360p|480p|720p|1080p|2160p|4k|fullhd)\b", plain_text, re.I)
+        if not res_match:
+            continue
+        res_key = "1080p" if res_match.group(1).lower() == "fullhd" else res_match.group(1).lower()
+        href_match = re.search(r'href=["\']([^"\']*pixeldrain[^"\']*)["\']', block, re.I)
+        if href_match:
+            if res_key in links:
+                res_key = f"{res_key}_alt{idx}"
+            links[res_key] = html.unescape(href_match.group(1))
+    return links
+
+
+def fetch_episodes_via_wp_api(max_days: int = MAX_AGE_DAYS) -> list[dict]:
+    """Mengambil daftar episode via WordPress REST API untuk bypass pagination Cloudflare."""
+    after_date = (datetime.now(timezone.utc) - timedelta(days=max_days)).strftime("%Y-%m-%dT%H:%M:%S")
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "application/json",
+        "Referer": f"{BASE_SITE_URL}/",
+    }
+
+    endpoints = [
+        f"{BASE_SITE_URL}/wp-json/wp/v2/posts",
+        f"{BASE_SITE_URL}/wp-json/wp/v2/episode",
+    ]
+
+    for endpoint in endpoints:
+        episodes, seen_urls = [], set()
+        print(f"[WP-API] Mencoba endpoint: {endpoint}")
+
+        for page_num in range(1, MAX_WP_PAGES + 1):
+            url = f"{endpoint}?per_page=100&page={page_num}&after={after_date}"
+            try:
+                resp = requests.get(url, headers=headers, timeout=25)
+            except Exception as e:
+                print(f"[WP-API] Error request page {page_num}: {e}")
+                break
+
+            if resp.status_code != 200:
+                print(f"[WP-API] Stop di page {page_num} (HTTP {resp.status_code})")
+                break
+
+            try:
+                posts = resp.json()
+            except ValueError:
+                print(f"[WP-API] Respons bukan JSON di page {page_num} (kemungkinan Cloudflare).")
+                break
+
+            if not isinstance(posts, list) or not posts:
+                break
+
+            for post in posts:
+                raw_link = (post.get("link") or "").strip()
+                raw_title = html.unescape((post.get("title", {}).get("rendered") or "").strip())
+                if not raw_link:
+                    continue
+                if "episode" not in raw_link.lower() and not re.search(r"\b(?:episode|eps?\.?)\s*\d+", raw_title, re.I):
+                    continue
+
+                ep_url = normalize_url(raw_link)
+                if ep_url in seen_urls:
+                    continue
+                seen_urls.add(ep_url)
+
+                content_html = post.get("content", {}).get("rendered") or ""
+                inline_pd_links = extract_pixeldrain_from_html(content_html)
+
+                episodes.append({
+                    "anime_name": extract_anime_name(raw_title),
+                    "episode_folder": extract_episode_folder(ep_url, "", raw_title),
+                    "title": raw_title,
+                    "card_text": "",
+                    "url": ep_url,
+                    "raw_url": raw_link,
+                    "release_hint": post.get("date", ""),
+                    "date_verified": True,
+                    "inline_pd_links": inline_pd_links,
+                })
+
+            total_pages = int(resp.headers.get("X-WP-TotalPages", "1") or "1")
+            print(f"[WP-API] Page {page_num}/{total_pages}: total terkumpul {len(episodes)} episode.")
+            if page_num >= total_pages:
+                break
+            time.sleep(random.uniform(0.5, 1.0))
+
+        if episodes:
+            return episodes
+
+    return []
 
 
 def download_and_rclone_upload(pixeldrain_url: str, ep: dict, resolution: str, history: dict) -> tuple[str, dict | None]:
@@ -356,12 +461,8 @@ async def scrape_all_recent_episodes(page) -> list[dict]:
         count = len(items)
         if count == 0:
             consecutive_empty_pages += 1
-            page_title = await page.title()
-            snippet = re.sub(r"\s+", " ", (await page.locator("body").inner_text())[:200]).strip()
-            print(f"[INFO] Halaman {page_num} kosong ({consecutive_empty_pages}/{MAX_CONSECUTIVE_EMPTY_PAGES}). Title='{page_title}' | Snippet='{snippet}'")
             if consecutive_empty_pages >= MAX_CONSECUTIVE_EMPTY_PAGES:
                 break
-            await asyncio.sleep(random.uniform(1.0, 1.8))
             continue
 
         consecutive_empty_pages = 0
@@ -376,7 +477,7 @@ async def scrape_all_recent_episodes(page) -> list[dict]:
                 continue
 
             if raw_url.startswith("/"):
-                raw_url = f"https://v2.samehadaku.how{raw_url}"
+                raw_url = f"{BASE_SITE_URL}{raw_url}"
             ep_url = normalize_url(raw_url)
             if ep_url in seen_urls:
                 continue
@@ -395,150 +496,3 @@ async def scrape_all_recent_episodes(page) -> list[dict]:
                 "anime_name": extract_anime_name(title),
                 "episode_folder": extract_episode_folder(ep_url, card_text, title),
                 "title": title,
-                "card_text": card_text,
-                "url": ep_url,
-                "raw_url": raw_url,
-                "release_hint": release_line,
-                "date_verified": is_recent is True,
-            })
-
-        if old_items == count and count > 0:
-            consecutive_old_pages += 1
-            print(f"[INFO] Halaman {page_num} seluruhnya di luar {MAX_AGE_DAYS} hari ({consecutive_old_pages}/{MAX_CONSECUTIVE_OLD_PAGES}).")
-            if consecutive_old_pages >= MAX_CONSECUTIVE_OLD_PAGES:
-                break
-        else:
-            consecutive_old_pages = 0
-
-        await asyncio.sleep(random.uniform(0.8, 1.6))
-
-    return episodes
-
-
-async def extract_all_mkv_pixeldrain_links(page, ep: dict) -> tuple[dict[str, str], bool]:
-    await page.goto(ep["raw_url"], wait_until="domcontentloaded", timeout=60000)
-    await wait_for_cloudflare(page)
-    try:
-        await page.locator("div.download-eps").first.wait_for(state="attached", timeout=10000)
-    except Exception:
-        pass
-
-    if not ep["date_verified"]:
-        meta_el = page.locator("meta[property='article:published_time'], time[datetime]").first
-        if await meta_el.count() > 0:
-            pub_str = await meta_el.get_attribute("content") or await meta_el.get_attribute("datetime")
-            if parse_is_within_days(pub_str, MAX_AGE_DAYS) is False:
-                return {}, True
-
-    mkv_section = page.locator("div.download-eps", has_text=re.compile(r"\bMKV\b", re.I)).first
-    if await mkv_section.count() == 0:
-        mkv_section = page.locator("div.download-eps").first
-
-    links = {}
-    if await mkv_section.count() > 0:
-        rows = mkv_section.locator("li")
-        for i in range(await rows.count()):
-            row = rows.nth(i)
-            row_text = (await row.inner_text()).strip()
-            res_match = re.search(r"(?<!\d)(360p|480p|720p|1080p|2160p|4k|fullhd)\b", row_text, re.I)
-            if not res_match:
-                continue
-            res_key = "1080p" if res_match.group(1).lower() == "fullhd" else res_match.group(1).lower()
-            if res_key in links:
-                res_key = f"{res_key}_alt{i}"
-
-            pd_link = row.locator("a[href*='pixeldrain' i]").first
-            if await pd_link.count() == 0:
-                pd_link = row.locator("a", has_text=re.compile(r"pixeldrain", re.I)).first
-            if await pd_link.count() > 0:
-                href = await pd_link.get_attribute("href")
-                if href:
-                    links[res_key] = href
-    return links, False
-
-
-async def main():
-    history = pull_history()
-    stats = {"UPLOADED": 0, "SKIPPED": 0, "FAILED": 0}
-    stop_batch = False
-    history_dirty = False
-
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
-        context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            extra_http_headers={"Referer": "https://v2.samehadaku.how/"},
-        )
-        page = await context.new_page()
-        await stealth_async(page)
-
-        try:
-            episodes = await scrape_all_recent_episodes(page)
-            print(f"[INFO] Ditemukan {len(episodes)} episode (<= {MAX_AGE_DAYS} hari).")
-
-            for ep in episodes:
-                if stop_batch or stats["UPLOADED"] >= MAX_FILES_PER_RUN:
-                    break
-
-                complete_key = f"{ep['url']}|__COMPLETE__"
-                if complete_key in history:
-                    stats["SKIPPED"] += 1
-                    continue
-
-                print(f"\n[PROCESS] {ep['anime_name']} | {ep['episode_folder']}")
-                pd_links, is_expired = await extract_all_mkv_pixeldrain_links(page, ep)
-                if is_expired or not pd_links:
-                    continue
-
-                failed_in_ep = 0
-                ep_dirty = False
-                for res, pd_url in pd_links.items():
-                    if stats["UPLOADED"] >= MAX_FILES_PER_RUN:
-                        print(f"[INFO] Mencapai batas MAX_FILES_PER_RUN ({MAX_FILES_PER_RUN}), lanjut di jadwal berikutnya.")
-                        break
-                    try:
-                        status, entry = await asyncio.to_thread(
-                            download_and_rclone_upload, pd_url, ep, res, history
-                        )
-                        stats[status] += 1
-                        if entry:
-                            history[f"{ep['url']}|{res}"] = entry
-                            ep_dirty = True
-                            history_dirty = True
-                    except subprocess.CalledProcessError as e:
-                        err_msg = (e.stderr or "").lower()
-                        print(f"    [{res}] [RCLONE ERROR] {e.stderr[:250]}")
-                        failed_in_ep += 1
-                        stats["FAILED"] += 1
-                        if "storagequotaexceeded" in err_msg:
-                            print("[CRITICAL] Kapasitas Google Drive penuh! Menghentikan job.")
-                            stop_batch = True
-                            break
-                    except Exception as e:
-                        print(f"    [{res}] [ERROR] {e}")
-                        failed_in_ep += 1
-                        stats["FAILED"] += 1
-
-                    await asyncio.sleep(random.uniform(0.8, 1.5))
-
-                if not stop_batch and failed_in_ep == 0 and STANDARD_MKV_RESOLUTIONS.issubset(set(pd_links.keys())):
-                    history[complete_key] = {"completed_at": datetime.now(WIB).isoformat(timespec="seconds")}
-                    ep_dirty = True
-                    history_dirty = True
-
-                if ep_dirty:
-                    push_history(history)
-                    history_dirty = False
-        finally:
-            if history_dirty:
-                try:
-                    push_history(history)
-                except Exception as e:
-                    print(f"[WARN] Gagal push_history di blok finally: {e}")
-            await browser.close()
-
-    print(f"\n=== SELESAI === Uploaded: {stats['UPLOADED']} | Skipped: {stats['SKIPPED']} | Failed: {stats['FAILED']}")
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
