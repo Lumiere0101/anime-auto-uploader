@@ -26,6 +26,7 @@ MAX_PAGES = int(os.getenv("MAX_PAGES", "80"))
 MAX_FILES_PER_RUN = int(os.getenv("MAX_FILES_PER_RUN", "60"))
 MAX_CONSECUTIVE_OLD_PAGES = int(os.getenv("MAX_CONSECUTIVE_OLD_PAGES", "2"))
 MAX_CONSECUTIVE_EMPTY_PAGES = int(os.getenv("MAX_CONSECUTIVE_EMPTY_PAGES", "2"))
+CF_MAX_WAIT_SEC = int(os.getenv("CF_MAX_WAIT_SEC", "15"))
 WIB = timezone(timedelta(hours=7))
 
 LOCAL_HISTORY_FILE = "download_history.json"
@@ -219,6 +220,31 @@ def download_and_rclone_upload(pixeldrain_url: str, ep: dict, resolution: str, h
             os.remove(tmp_path)
 
 
+async def wait_for_cloudflare(page, max_wait_sec: int = CF_MAX_WAIT_SEC) -> bool:
+    for _ in range(max_wait_sec):
+        title = (await page.title()).lower()
+        if "just a moment" not in title and "attention required" not in title:
+            return True
+        await page.wait_for_timeout(1000)
+    return False
+
+
+async def go_to_next_page(page, next_url: str) -> bool:
+    next_btn = page.locator("a.next, a.nextpostslink, .pagination a[rel='next'], a:has-text('»')").first
+    if await next_btn.count() > 0:
+        try:
+            await next_btn.scroll_into_view_if_needed()
+            await asyncio.sleep(random.uniform(0.5, 1.2))
+            await next_btn.click(timeout=15000)
+            await page.wait_for_load_state("domcontentloaded", timeout=30000)
+            return await wait_for_cloudflare(page)
+        except Exception as e:
+            print(f"[WARN] Klik pagination gagal, fallback ke goto(): {e}")
+
+    await page.goto(next_url, wait_until="domcontentloaded", timeout=60000)
+    return await wait_for_cloudflare(page)
+
+
 async def extract_cards_from_page(page) -> tuple[list[dict], str]:
     raw_items = await page.evaluate(
         """() => {
@@ -290,64 +316,36 @@ async def extract_cards_from_page(page) -> tuple[list[dict], str]:
     return fallback_items, "fallback-locator"
 
 
-async def resolve_next_page_url(page, current_page_num: int) -> str:
-    next_href = await page.evaluate(
-        """() => {
-            const selectors = [
-                "a.next",
-                "a.nextpostslink",
-                ".pagination a[rel='next']",
-                ".pagination a:has-text('»')",
-                "a:has-text('»')",
-                ".wp-pagenavi a.nextpostslink"
-            ];
-            for (const sel of selectors) {
-                try {
-                    const el = document.querySelector(sel);
-                    if (el && el.getAttribute("href")) {
-                        return el.getAttribute("href");
-                    }
-                } catch (e) {}
-            }
-            const allLinks = Array.from(document.querySelectorAll("a[href*='/anime-terbaru/page/']"));
-            for (const a of allLinks) {
-                const t = (a.innerText || "").trim();
-                if (t === "»" || t === ">" || t.toLowerCase() === "next") {
-                    const h = a.getAttribute("href");
-                    if (h) return h;
-                }
-            }
-            return "";
-        }"""
-    )
-    if next_href:
-        if next_href.startswith("/"):
-            return f"https://v2.samehadaku.how{next_href}"
-        return next_href
-    return f"{BASE_LATEST_URL}page/{current_page_num + 1}/"
-
-
 async def scrape_all_recent_episodes(page) -> list[dict]:
     episodes, seen_urls = [], set()
-    next_url = BASE_LATEST_URL
     consecutive_old_pages = 0
     consecutive_empty_pages = 0
 
     for page_num in range(1, MAX_PAGES + 1):
-        if not next_url:
-            break
-        print(f"[SCAN] Halaman {page_num}: {next_url}")
+        target_url = BASE_LATEST_URL if page_num == 1 else f"{BASE_LATEST_URL}page/{page_num}/"
+        print(f"[SCAN] Halaman {page_num}: {target_url}")
+
         try:
-            await page.goto(next_url, wait_until="domcontentloaded", timeout=60000)
+            if page_num == 1:
+                await page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+                passed = await wait_for_cloudflare(page)
+            else:
+                passed = await go_to_next_page(page, target_url)
         except Exception as e:
-            print(f"[WARN] Gagal membuka halaman {page_num} ({next_url}): {e}")
+            print(f"[WARN] Gagal membuka halaman {page_num}: {e}")
             consecutive_empty_pages += 1
             if consecutive_empty_pages >= MAX_CONSECUTIVE_EMPTY_PAGES:
                 break
-            next_url = f"{BASE_LATEST_URL}page/{page_num + 1}/"
             continue
 
-        await page.wait_for_timeout(1800)
+        if not passed:
+            print(f"[WARN] Halaman {page_num} tertahan Cloudflare lebih dari {CF_MAX_WAIT_SEC} detik.")
+            consecutive_empty_pages += 1
+            if consecutive_empty_pages >= MAX_CONSECUTIVE_EMPTY_PAGES:
+                break
+            continue
+
+        await page.wait_for_timeout(1500)
         try:
             await page.evaluate("window.scrollTo(0, document.body.scrollHeight * 0.45)")
             await page.wait_for_timeout(700)
@@ -363,7 +361,6 @@ async def scrape_all_recent_episodes(page) -> list[dict]:
             print(f"[INFO] Halaman {page_num} kosong ({consecutive_empty_pages}/{MAX_CONSECUTIVE_EMPTY_PAGES}). Title='{page_title}' | Snippet='{snippet}'")
             if consecutive_empty_pages >= MAX_CONSECUTIVE_EMPTY_PAGES:
                 break
-            next_url = f"{BASE_LATEST_URL}page/{page_num + 1}/"
             await asyncio.sleep(random.uniform(1.0, 1.8))
             continue
 
@@ -413,7 +410,6 @@ async def scrape_all_recent_episodes(page) -> list[dict]:
         else:
             consecutive_old_pages = 0
 
-        next_url = await resolve_next_page_url(page, page_num)
         await asyncio.sleep(random.uniform(0.8, 1.6))
 
     return episodes
@@ -421,6 +417,7 @@ async def scrape_all_recent_episodes(page) -> list[dict]:
 
 async def extract_all_mkv_pixeldrain_links(page, ep: dict) -> tuple[dict[str, str], bool]:
     await page.goto(ep["raw_url"], wait_until="domcontentloaded", timeout=60000)
+    await wait_for_cloudflare(page)
     try:
         await page.locator("div.download-eps").first.wait_for(state="attached", timeout=10000)
     except Exception:
