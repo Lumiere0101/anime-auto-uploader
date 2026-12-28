@@ -1,0 +1,163 @@
+"""Data normalization helpers and Schema v2 structures."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from typing import Any
+from urllib.parse import urlparse
+
+SCHEMA_VERSION = 2
+
+_INVALID_FS_CHARS = re.compile(r'[\\/:*?"<>|]+')
+_MULTISPACE = re.compile(r"\s+")
+_BATCH_PATTERN = re.compile(r"\bbatch\b", re.IGNORECASE)
+_EP_NUM_PATTERN = re.compile(
+    r"(?:episode|ep|eps)\s*[-.:]?\s*(\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_SPECIAL_TAG_PATTERN = re.compile(
+    r"\b(ova|oad|ona|special|sp|movie|recap)\b(?:\s*(\d+(?:\.\d+)?))?",
+    re.IGNORECASE,
+)
+_SLUG_EP_SUFFIX = re.compile(
+    r"-(?:episode|ep|eps)-\d+(?:[.-]\d+)?(?:-[a-z0-9-]+)?$"
+    r"|-(?:ova|oad|ona|special|sp|movie)(?:-\d+)?(?:-[a-z0-9-]+)?$",
+    re.IGNORECASE,
+)
+_TITLE_EP_SUFFIX = re.compile(
+    r"\s*(?:episode|ep|eps|ova|oad|ona|special|sp|movie|subtitle\s+indonesia|sub\s+indo).*$",
+    re.IGNORECASE,
+)
+
+
+def now_iso(tz: Any) -> str:
+    """Return current timezone-aware ISO 8601 timestamp (seconds precision)."""
+    return datetime.now(tz).isoformat(timespec="seconds")
+
+
+def sanitize_name(name: str) -> str:
+    """Clean anime/folder/file names for Google Drive & Windows compatibility."""
+    cleaned = _INVALID_FS_CHARS.sub(" ", name or "")
+    cleaned = _MULTISPACE.sub(" ", cleaned).strip(" .")
+    return cleaned or "Unknown"
+
+
+def slugify_text(text: str) -> str:
+    """Convert arbitrary text into a lowercase hyphenated slug."""
+    s = (text or "").lower().strip()
+    s = re.sub(r"[^a-z0-9]+", "-", s)
+    return s.strip("-") or "unknown"
+
+
+def url_to_slug(url: str) -> str:
+    """Extract canonical domain-independent slug from a Samehadaku episode URL."""
+    parsed = urlparse((url or "").strip())
+    path = parsed.path.strip("/").lower()
+    if not path:
+        return slugify_text(url)
+    # Use the final path segment for WP permalinks like /anime-episode-1/
+    segment = path.split("/")[-1]
+    return re.sub(r"[^a-z0-9._-]+", "-", segment).strip("-") or "unknown"
+
+
+def is_batch_post(title: str = "", slug: str = "", url: str = "") -> bool:
+    """Return True if the post looks like a batch release."""
+    haystack = " ".join([title or "", slug or "", url or ""])
+    return bool(_BATCH_PATTERN.search(haystack))
+
+
+def parse_episode_info(title: str, slug: str = "") -> tuple[float | None, str]:
+    """Parse episode number (supports decimals & OVA/Special) and human label.
+
+    Examples:
+        "Anime Title Episode 8"     -> (8.0, "Episode 08")
+        "Anime Title Episode 8.5"   -> (8.5, "Episode 08.5")
+        "Anime Title Episode 100"   -> (100.0, "Episode 100")
+        "Anime Title OVA 2"         -> (2.0, "OVA 02")
+        "Anime Title OVA"           -> (None, "OVA")
+    """
+    source = (title or "").strip()
+    slug_fallback = (slug or "").replace("-", " ")
+
+    for text in (source, slug_fallback):
+        match = _EP_NUM_PATTERN.search(text)
+        if match:
+            raw_num = match.group(1)
+            num = float(raw_num)
+            label = format_episode_label(num)
+            return num, label
+
+    for text in (source, slug_fallback):
+        match = _SPECIAL_TAG_PATTERN.search(text)
+        if match:
+            tag = match.group(1).upper()
+            if tag in {"SP", "SPECIAL"}:
+                tag = "Special"
+            elif tag == "MOVIE":
+                tag = "Movie"
+            elif tag == "RECAP":
+                tag = "Recap"
+            raw_num = match.group(2)
+            if raw_num:
+                num = float(raw_num)
+                if num.is_integer():
+                    return num, f"{tag} {int(num):02d}"
+                return num, f"{tag} {num:g}"
+            return None, tag
+
+    return None, "Episode 00"
+
+
+def format_episode_label(num: float) -> str:
+    """Format numeric episode with zero-padding while preserving decimals."""
+    if num.is_integer():
+        return f"Episode {int(num):02d}"
+    int_part = int(num)
+    frac_str = f"{num:.6f}".rstrip("0").split(".")[1]
+    return f"Episode {int_part:02d}.{frac_str}"
+
+
+def extract_anime_title(title: str) -> str:
+    """Derive clean anime title from a Samehadaku episode post title."""
+    cleaned = _TITLE_EP_SUFFIX.sub("", title or "").strip(" -:|")
+    return sanitize_name(cleaned) if cleaned else sanitize_name(title)
+
+
+def extract_anime_slug(episode_slug: str, anime_title: str = "") -> str:
+    """Derive stable anime slug from episode slug or fallback to anime title."""
+    base = (episode_slug or "").strip("/").lower()
+    if base:
+        stripped = _SLUG_EP_SUFFIX.sub("", base).strip("-")
+        if stripped:
+            return stripped
+    return slugify_text(anime_title)
+
+
+def build_episode_folder(anime: str, episode_label: str) -> str:
+    """Relative Drive folder path: '<anime>/<episode_label>'."""
+    return f"{sanitize_name(anime)}/{sanitize_name(episode_label)}"
+
+
+def build_output_filename(
+    anime: str,
+    episode_label: str,
+    resolution: str,
+    container: str,
+) -> str:
+    """Build consistent filename: '<anime> - <episode_label> [<res>].<ext>'."""
+    ext = container.lower().lstrip(".")
+    if ext not in {"mkv", "mp4"}:
+        ext = "mkv"
+    return f"{sanitize_name(anime)} - {sanitize_name(episode_label)} [{resolution.lower()}].{ext}"
+
+
+def empty_history(active_base_url: str | None = None, updated_at: str | None = None) -> dict[str, Any]:
+    """Create a fresh Schema v2 history document."""
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "active_base_url": active_base_url,
+        "updated_at": updated_at,
+        "episodes": {},
+        "seen_pd_ids": {},
+    }

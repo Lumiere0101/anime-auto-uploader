@@ -1,6 +1,12 @@
-rclone.conf
-download_history.json
 __pycache__/
-*.pyc
-.env
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+tmp/
 *.mkv
+*.mp4
+*.part
+.env
+rclone.conf
+*.egg-info/

@@ -1,0 +1,66 @@
+name: Reset Google Drive (Archive Legacy)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Execute server-side archive moves (false = safe dry-run preview)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: anime-auto-uploader
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  reset-drive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      RCLONE_REMOTE: "gdrive:Anime_MKV"
+      APPLY_RESET: ${{ inputs.apply && 'true' || 'false' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install --no-deps -e .
+
+      - name: Install rclone
+        run: |
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+
+      - name: Configure rclone
+        env:
+          RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
+        run: |
+          if [ -z "${RCLONE_CONF_B64:-}" ]; then
+            echo "::error::Secret RCLONE_CONF_B64 is empty or not configured."
+            exit 1
+          fi
+          mkdir -p ~/.config/rclone
+          printf '%s' "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+
+      - name: Run reset_drive.py
+        run: |
+          if [ "$APPLY_RESET" = "true" ]; then
+            python scripts/reset_drive.py --apply
+          else
+            python scripts/reset_drive.py
+          fi

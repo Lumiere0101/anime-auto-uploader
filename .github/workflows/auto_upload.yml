@@ -1,41 +1,71 @@
-name: Auto Upload Weekly Anime to Main GDrive
+name: Anime Auto Uploader (v2)
 
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "0 */4 * * *"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run without uploading files or modifying _meta/"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
-  group: anime-gdrive-sync
+  group: anime-auto-uploader
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
-  sync:
+  upload:
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
+    env:
+      ENTRY_URL: "https://samehadaku.care"
+      RCLONE_REMOTE: "gdrive:Anime_MKV"
+      MAX_AGE_DAYS: "7"
+      MAX_FILES_PER_RUN: "60"
+      MAX_RUNTIME_MINUTES: "35"
+      TARGET_RESOLUTIONS: "720p,1080p"
+      TIMEZONE: "Asia/Jakarta"
+      DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+
     steps:
-      - name: Checkout repo
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
 
-      - name: Install dependencies & rclone
+      - name: Install dependencies
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq rclone
-          pip install -q playwright playwright-stealth==1.0.6 requests
-          playwright install chromium
-          playwright install-deps chromium
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install --no-deps -e .
+          playwright install --with-deps chromium
 
-      - name: Configure rclone from GitHub Secret
+      - name: Install rclone
+        run: |
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+
+      - name: Configure rclone
         env:
           RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
         run: |
+          if [ -z "${RCLONE_CONF_B64:-}" ]; then
+            echo "::error::Secret RCLONE_CONF_B64 is empty or not configured."
+            exit 1
+          fi
           mkdir -p ~/.config/rclone
-          echo "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          printf '%s' "$RCLONE_CONF_B64" | base64 -d > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
 
-      - name: Run Anime Scraper & Uploader
-        run: python scraper.py
+      - name: Run uploader
+        run: |
+          python -m src.main

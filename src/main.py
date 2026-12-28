@@ -1,0 +1,398 @@
+"""Main CLI orchestrator for anime-auto-uploader (Schema v2)."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import requests
+
+from src.config import Config
+from src.history import parse_history_text, upload_history_bundle
+from src.models import (
+    build_episode_folder,
+    build_output_filename,
+    now_iso,
+)
+from src.parser import (
+    EpisodePost,
+    fetch_page_html_playwright,
+    fetch_recent_episodes,
+    parse_pixeldrain_queues,
+)
+from src.pixeldrain import PixeldrainError, download_file, fetch_file_info
+from src.rclone import RcloneClient, RcloneError
+from src.resolver import resolve_active_domain
+
+logger = logging.getLogger("anime_auto_uploader")
+
+
+def _configure_logging(verbose: bool = False) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+
+def _should_stop(deadline_monotonic: float, uploaded_count: int, max_files: int) -> bool:
+    if uploaded_count >= max_files:
+        return True
+    return time.monotonic() >= deadline_monotonic
+
+
+def _ensure_episode_record(
+    history: dict[str, Any],
+    post: EpisodePost,
+    timestamp: str,
+) -> dict[str, Any]:
+    episodes = history.setdefault("episodes", {})
+    record = episodes.get(post.slug)
+    folder = build_episode_folder(post.anime, post.episode_label)
+    if record is None:
+        record = {
+            "anime": post.anime,
+            "anime_slug": post.anime_slug,
+            "episode_num": post.episode_num,
+            "episode_label": post.episode_label,
+            "folder": folder,
+            "source_url": post.url,
+            "status": "partial",
+            "files": {},
+            "check_attempts": 0,
+            "last_checked_at": timestamp,
+            "completed_at": None,
+        }
+        episodes[post.slug] = record
+    else:
+        record["source_url"] = post.url
+        record["folder"] = folder
+        record.setdefault("files", {})
+        record.setdefault("check_attempts", 0)
+    return record
+
+
+def _update_episode_status(
+    record: dict[str, Any],
+    target_resolutions: tuple[str, ...],
+    max_check_attempts: int,
+    timestamp: str,
+) -> None:
+    files: dict[str, Any] = record.get("files", {})
+    if all(res in files for res in target_resolutions):
+        record["status"] = "complete"
+        if not record.get("completed_at"):
+            record["completed_at"] = timestamp
+    elif int(record.get("check_attempts") or 0) >= max_check_attempts:
+        record["status"] = "stale"
+    else:
+        record["status"] = "partial"
+
+
+def run(config: Config, max_episodes: int | None = None) -> int:
+    start_monotonic = time.monotonic()
+    deadline_monotonic = start_monotonic + (config.max_runtime_minutes * 60)
+    started_at = now_iso(config.tz)
+
+    rclone = RcloneClient()
+    session = requests.Session()
+    session.headers.update({"User-Agent": config.request_user_agent})
+
+    summary: dict[str, Any] = {
+        "started_at": started_at,
+        "finished_at": None,
+        "dry_run": config.dry_run,
+        "active_base_url": None,
+        "domain_source": None,
+        "episodes_seen": 0,
+        "episodes_skipped": 0,
+        "files_uploaded": 0,
+        "files_failed": 0,
+        "stopped_by_time_budget": False,
+        "stopped_by_file_limit": False,
+        "errors": [],
+    }
+
+    # 1. Load Schema v2 history from Drive
+    try:
+        raw_history = rclone.read_text(config.history_remote_path)
+    except RcloneError as exc:
+        if config.dry_run:
+            logger.warning("[DRY-RUN] %s; proceeding with empty local history.", exc)
+            raw_history = None
+        else:
+            logger.error("Failed reading history from Drive: %s", exc)
+            return 1
+    history = parse_history_text(raw_history)
+    dirty = False
+
+    # 2. Resolve active Samehadaku domain
+    try:
+        active_base_url, domain_source = resolve_active_domain(
+            entry_url=config.entry_url,
+            cached_base_url=history.get("active_base_url"),
+            base_site_override=config.base_site,
+            session=session,
+            timeout=config.http_timeout,
+            use_playwright_fallback=config.use_playwright_fallback,
+        )
+    except RuntimeError as exc:
+        logger.error("%s", exc)
+        summary["errors"].append(str(exc))
+        summary["finished_at"] = now_iso(config.tz)
+        return 1
+
+    summary["active_base_url"] = active_base_url
+    summary["domain_source"] = domain_source
+    if history.get("active_base_url") != active_base_url:
+        logger.info(
+            "Updating active_base_url: %r -> %r",
+            history.get("active_base_url"),
+            active_base_url,
+        )
+        history["active_base_url"] = active_base_url
+        dirty = True
+
+    # 3. Fetch recent non-batch episodes
+    try:
+        posts = fetch_recent_episodes(
+            base_url=active_base_url,
+            session=session,
+            max_age_days=config.max_age_days,
+            max_pages=config.max_api_pages,
+            timeout=config.http_timeout,
+            now=datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+    except Exception as exc:
+        logger.error("Failed fetching episode list: %s", exc)
+        summary["errors"].append(f"fetch_episodes: {exc}")
+        posts = []
+
+    summary["episodes_seen"] = len(posts)
+    if max_episodes is not None and max_episodes > 0:
+        posts = posts[:max_episodes]
+    logger.info(
+        "Found %d recent non-batch episode(s) (processing %d, MAX_AGE_DAYS=%d, targets=%s, dry_run=%s)",
+        summary["episodes_seen"],
+        len(posts),
+        config.max_age_days,
+        ",".join(config.target_resolutions),
+        config.dry_run,
+    )
+
+    config.work_dir.mkdir(parents=True, exist_ok=True)
+    seen_pd_ids: dict[str, str] = history.setdefault("seen_pd_ids", {})
+
+    try:
+        for post in posts:
+            if _should_stop(deadline_monotonic, summary["files_uploaded"], config.max_files_per_run):
+                if summary["files_uploaded"] >= config.max_files_per_run:
+                    summary["stopped_by_file_limit"] = True
+                    logger.info("Reached MAX_FILES_PER_RUN=%d; stopping cleanly.", config.max_files_per_run)
+                else:
+                    summary["stopped_by_time_budget"] = True
+                    logger.warning(
+                        "Reached MAX_RUNTIME_MINUTES=%d; stopping cleanly to save state.",
+                        config.max_runtime_minutes,
+                    )
+                break
+
+            existing = history.get("episodes", {}).get(post.slug)
+            if existing and existing.get("status") in {"complete", "stale"}:
+                summary["episodes_skipped"] += 1
+                continue
+
+            ts = now_iso(config.tz)
+            record = _ensure_episode_record(history, post, timestamp=ts)
+            record["check_attempts"] = int(record.get("check_attempts") or 0) + 1
+            record["last_checked_at"] = ts
+            dirty = True
+
+            queues = parse_pixeldrain_queues(
+                post.content_html,
+                target_resolutions=config.target_resolutions,
+            )
+
+            # Fallback to Playwright stealth if API HTML had no target links
+            if not queues and config.use_playwright_fallback:
+                logger.info("No Pixeldrain links in API HTML for %s; trying Playwright fallback.", post.slug)
+                rendered_html = fetch_page_html_playwright(post.url, timeout=config.http_timeout)
+                if rendered_html:
+                    queues = parse_pixeldrain_queues(
+                        rendered_html,
+                        target_resolutions=config.target_resolutions,
+                    )
+
+            if config.dry_run:
+                queue_desc = {
+                    r: [f"{c.pd_id}({c.container.upper()})" for c in cands]
+                    for r, cands in queues.items()
+                }
+                logger.info(
+                    "[DRY-RUN] Episode: %s | %s (%s) -> candidates=%s",
+                    post.anime,
+                    post.episode_label,
+                    post.slug,
+                    queue_desc,
+                )
+
+            for res in config.target_resolutions:
+                if _should_stop(deadline_monotonic, summary["files_uploaded"], config.max_files_per_run):
+                    break
+
+                if res in record["files"]:
+                    continue
+
+                candidates = queues.get(res, [])
+                if not candidates:
+                    logger.debug("No %s Pixeldrain candidates for %s", res, post.slug)
+                    continue
+
+                uploaded_for_res = False
+                for cand in candidates:
+                    if cand.pd_id in seen_pd_ids:
+                        logger.debug("Skipping already-seen pd_id=%s (%s)", cand.pd_id, seen_pd_ids[cand.pd_id])
+                        continue
+
+                    try:
+                        info = fetch_file_info(
+                            cand.pd_id,
+                            session=session,
+                            fallback_container=cand.container if cand.container in {"mkv", "mp4"} else "mkv",
+                            timeout=config.http_timeout,
+                        )
+                    except PixeldrainError as exc:
+                        logger.warning("Skipping candidate %s (%s %s): %s", cand.pd_id, post.slug, res, exc)
+                        continue
+
+                    filename = build_output_filename(
+                        anime=post.anime,
+                        episode_label=post.episode_label,
+                        resolution=res,
+                        container=info.container,
+                    )
+                    remote_dest = f"{config.rclone_remote}/{record['folder']}/{filename}"
+
+                    if config.dry_run:
+                        logger.info(
+                            "[DRY-RUN] Would download pd_id=%s (%s, %s) -> %s",
+                            cand.pd_id,
+                            info.container.upper(),
+                            res,
+                            remote_dest,
+                        )
+                        uploaded_for_res = True
+                        summary["files_uploaded"] += 1
+                        break
+
+                    local_tmp = config.work_dir / filename
+                    try:
+                        size_bytes = download_file(
+                            pd_id=cand.pd_id,
+                            dest_path=local_tmp,
+                            session=session,
+                            expected_size=info.size_bytes,
+                            timeout=config.download_timeout,
+                        )
+                        rclone.moveto(local_tmp, remote_dest)
+                    except (PixeldrainError, RcloneError, OSError) as exc:
+                        logger.warning(
+                            "Failed %s %s candidate pd_id=%s: %s",
+                            post.slug,
+                            res,
+                            cand.pd_id,
+                            exc,
+                        )
+                        summary["files_failed"] += 1
+                        summary["errors"].append(f"{post.slug}|{res}|{cand.pd_id}: {exc}")
+                        continue
+                    finally:
+                        # Guarantee cleanup of temp video file even on error
+                        if local_tmp.exists():
+                            local_tmp.unlink(missing_ok=True)
+                        part_file = local_tmp.with_suffix(local_tmp.suffix + ".part")
+                        if part_file.exists():
+                            part_file.unlink(missing_ok=True)
+
+                    done_ts = now_iso(config.tz)
+                    record["files"][res] = {
+                        "filename": filename,
+                        "container": info.container,
+                        "pd_id": cand.pd_id,
+                        "size_bytes": size_bytes,
+                        "downloaded_at": done_ts,
+                    }
+                    seen_pd_ids[cand.pd_id] = f"{post.slug}:{res}"
+                    summary["files_uploaded"] += 1
+                    uploaded_for_res = True
+                    dirty = True
+                    logger.info("Uploaded %s (%s, %d bytes)", remote_dest, info.container.upper(), size_bytes)
+                    break  # Max 1 successful file per resolution (no _alt2)
+
+                if not uploaded_for_res and candidates:
+                    logger.warning("All candidates exhausted for %s [%s]", post.slug, res)
+
+            if not config.dry_run:
+                _update_episode_status(
+                    record=record,
+                    target_resolutions=config.target_resolutions,
+                    max_check_attempts=config.max_check_attempts,
+                    timestamp=now_iso(config.tz),
+                )
+    finally:
+        summary["finished_at"] = now_iso(config.tz)
+        if not config.dry_run and (dirty or raw_history is None):
+            try:
+                upload_history_bundle(
+                    rclone=rclone,
+                    history=history,
+                    last_run=summary,
+                    history_remote_path=config.history_remote_path,
+                    last_run_remote_path=config.last_run_remote_path,
+                    backups_remote_dir=config.backups_remote_dir,
+                    index_remote_path=config.index_remote_path,
+                    work_dir=config.work_dir,
+                    tz=config.tz,
+                    target_resolutions=config.target_resolutions,
+                    backup_keep_days=config.backup_keep_days,
+                )
+                logger.info("Saved metadata bundle (_meta/* and _INDEX.md) to %s", config.rclone_remote)
+            except Exception as exc:
+                logger.error("Failed uploading metadata bundle: %s", exc)
+                summary["errors"].append(f"save_meta: {exc}")
+                return 1
+        elif config.dry_run:
+            logger.info("[DRY-RUN] Skipping metadata upload to %s", config.rclone_remote)
+
+    logger.info(
+        "Run finished: seen=%d skipped=%d uploaded=%d failed=%d",
+        summary["episodes_seen"],
+        summary["episodes_skipped"],
+        summary["files_uploaded"],
+        summary["files_failed"],
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Anime Auto Uploader (Samehadaku -> Pixeldrain -> GDrive)")
+    parser.add_argument("--dry-run", action="store_true", help="Simulate run without uploading or writing history")
+    parser.add_argument("--max-episodes", type=int, default=None, help="Limit number of episodes processed (useful for dry-run)")
+    parser.add_argument("--verbose", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+
+    _configure_logging(verbose=args.verbose)
+    config = Config.from_env()
+    if args.dry_run:
+        config = Config(**{**config.__dict__, "dry_run": True})
+    return run(config, max_episodes=args.max_episodes)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
