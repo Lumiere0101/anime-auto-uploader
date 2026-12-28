@@ -18,7 +18,7 @@ class RcloneError(RuntimeError):
 class RcloneClient:
     """Thin subprocess wrapper around ``rclone``."""
 
-    def __init__(self, binary: str = "rclone", timeout: int = 900) -> None:
+    def __init__(self, binary: str = "rclone", timeout: int = 300) -> None:
         self.binary = binary
         self.timeout = timeout
 
@@ -35,6 +35,8 @@ class RcloneClient:
             )
         except FileNotFoundError as exc:
             raise RcloneError(f"rclone binary not found: {self.binary!r}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RcloneError(f"rclone timed out after {self.timeout}s: {' '.join(cmd)}") from exc
         if check and proc.returncode != 0:
             raise RcloneError(
                 f"rclone failed ({proc.returncode}): {' '.join(cmd)}\n{proc.stderr.strip()}"
