@@ -244,12 +244,14 @@ def fetch_recent_episodes(
     after_iso = (ref_now - timedelta(days=max_age_days)).strftime("%Y-%m-%dT%H:%M:%S")
 
     origin = base_url.rstrip("/")
+    wp_headers = {"Accept": "application/json", "Referer": f"{origin}/"}
     chosen_endpoint: str | None = None
     for endpoint in ("/wp-json/wp/v2/posts", "/wp-json/wp/v2/episode"):
         try:
             probe = session.get(
                 f"{origin}{endpoint}",
                 params={"per_page": 1},
+                headers=wp_headers,
                 timeout=timeout,
             )
             if probe.status_code == 200 and isinstance(probe.json(), list):
@@ -275,6 +277,7 @@ def fetch_recent_episodes(
                     "orderby": "date",
                     "order": "desc",
                 },
+                headers=wp_headers,
                 timeout=timeout,
             )
         except requests.RequestException as exc:
@@ -320,19 +323,39 @@ def fetch_page_html_playwright(url: str, timeout: int = 30) -> str | None:
         logger.warning("Playwright not installed; cannot fetch %s", url)
         return None
 
+    ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/126.0.0.0 Safari/537.36"
+    )
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            context = browser.new_context()
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
+            )
+            context = browser.new_context(user_agent=ua)
             page = context.new_page()
             try:
                 from playwright_stealth import stealth_sync
 
                 stealth_sync(page)
+            except ImportError:
+                try:
+                    from playwright_stealth import Stealth
+
+                    Stealth().apply_stealth_sync(page)
+                except Exception:
+                    pass
             except Exception:
                 pass
-            page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
-            page.wait_for_timeout(2500)
+            page.goto(url, wait_until="domcontentloaded", timeout=max(timeout, 45) * 1000)
+            for _ in range(15):
+                title = (page.title() or "").lower()
+                if "just a moment" not in title and "attention required" not in title:
+                    break
+                page.wait_for_timeout(1000)
+            page.wait_for_timeout(1500)
             html = page.content()
             browser.close()
             return html

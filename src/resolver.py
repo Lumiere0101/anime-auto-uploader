@@ -33,6 +33,10 @@ _JS_REDIRECT_RE = re.compile(
     r"(?:window\.location(?:\.href)?|location\.replace|location\.assign)\s*(?:=|\()\s*['\"](https?://[^'\"]+)['\"]",
     re.IGNORECASE,
 )
+_SAMEHADAKU_URL_RE = re.compile(
+    r"https?://[a-z0-9.-]*samehadaku[a-z0-9.-]*\.[a-z]{2,}",
+    re.IGNORECASE,
+)
 _SKIP_HOST_KEYWORDS = (
     "facebook.com",
     "twitter.com",
@@ -125,6 +129,10 @@ def extract_candidate_origins(html: str, base_url: str) -> list[str]:
     for href in other_anchors:
         add(href)
 
+    # 4. Raw Samehadaku URLs anywhere in HTML/text/data attributes
+    for match in _SAMEHADAKU_URL_RE.finditer(html or ""):
+        add(match.group(0))
+
     # Also allow the base_url itself as a last-resort candidate if it serves WP JSON
     if base_origin and not _is_ignored_host(base_origin) and base_origin not in seen:
         candidates.append(base_origin)
@@ -145,21 +153,36 @@ def is_valid_wp_mirror(
     for endpoint in ("/wp-json/wp/v2/posts?per_page=1", "/wp-json/wp/v2/episode?per_page=1"):
         url = f"{origin}{endpoint}"
         try:
-            resp = session.get(url, timeout=timeout, allow_redirects=True)
+            resp = session.get(
+                url,
+                headers={"Accept": "application/json", "Referer": f"{origin}/"},
+                timeout=timeout,
+                allow_redirects=True,
+            )
+        except TypeError:
+            # Support simplified test fake sessions without headers kwarg
+            try:
+                resp = session.get(url, timeout=timeout, allow_redirects=True)
+            except requests.RequestException as exc:
+                logger.info("Mirror check error for %s: %s", url, exc)
+                continue
         except requests.RequestException as exc:
-            logger.debug("Mirror check failed for %s: %s", url, exc)
+            logger.info("Mirror check error for %s: %s", url, exc)
             continue
 
         if resp.status_code != 200:
+            logger.info("Mirror check %s -> HTTP %d", url, resp.status_code)
             continue
 
         content_type = (resp.headers.get("Content-Type") or "").lower()
         if "html" in content_type:
+            logger.info("Mirror check %s -> rejected HTML Content-Type (%s)", url, content_type)
             continue
 
         try:
             data = resp.json()
         except ValueError:
+            logger.info("Mirror check %s -> invalid JSON", url)
             continue
 
         if isinstance(data, list):
@@ -176,23 +199,43 @@ def _fetch_html_with_playwright(entry_url: str, timeout: int = 30) -> str | None
         logger.warning("Playwright not installed; skipping stealth fallback for %s", entry_url)
         return None
 
+    ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/126.0.0.0 Safari/537.36"
+    )
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            context = browser.new_context()
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
+            )
+            context = browser.new_context(user_agent=ua)
             page = context.new_page()
             try:
                 from playwright_stealth import stealth_sync
 
                 stealth_sync(page)
+            except ImportError:
+                try:
+                    from playwright_stealth import Stealth
+
+                    Stealth().apply_stealth_sync(page)
+                except Exception:
+                    pass
             except Exception:
                 pass
-            page.goto(entry_url, wait_until="domcontentloaded", timeout=timeout * 1000)
-            page.wait_for_timeout(3000)
+            page.goto(entry_url, wait_until="domcontentloaded", timeout=max(timeout, 45) * 1000)
+            for _ in range(15):
+                title = (page.title() or "").lower()
+                if "just a moment" not in title and "attention required" not in title:
+                    break
+                page.wait_for_timeout(1000)
+            page.wait_for_timeout(2000)
             html = page.content()
             final_url = page.url
+            logger.info("Playwright ENTRY_URL loaded: final_url=%s title=%r", final_url, page.title())
             browser.close()
-            # Prepend a synthetic meta hint if redirected
             final_origin = normalize_origin(final_url)
             entry_origin = normalize_origin(entry_url)
             if final_origin and final_origin != entry_origin:
@@ -222,6 +265,12 @@ def _resolve_from_entry(
     # Step 1: Try HTTP GET on ENTRY_URL and inspect redirects + HTML
     try:
         resp = session.get(entry_url, timeout=timeout, allow_redirects=True)
+        logger.info(
+            "ENTRY_URL HTTP fetch: status=%d final_url=%s history=%d",
+            resp.status_code,
+            resp.url,
+            len(resp.history),
+        )
         for hist in resp.history:
             enqueue(normalize_origin(hist.headers.get("Location", "")))
         enqueue(normalize_origin(resp.url))
@@ -231,6 +280,7 @@ def _resolve_from_entry(
     except requests.RequestException as exc:
         logger.warning("HTTP fetch for ENTRY_URL %s failed: %s", entry_url, exc)
 
+    logger.info("ENTRY_URL HTTP candidates: %s", candidates)
     for cand in candidates:
         if is_valid_wp_mirror(cand, session, timeout=timeout):
             return cand
@@ -241,6 +291,7 @@ def _resolve_from_entry(
         html = fetcher(entry_url, timeout)
         if html:
             pw_candidates = extract_candidate_origins(html, entry_url)
+            logger.info("ENTRY_URL Playwright candidates: %s", pw_candidates)
             for cand in pw_candidates:
                 if cand not in seen and is_valid_wp_mirror(cand, session, timeout=timeout):
                     return cand

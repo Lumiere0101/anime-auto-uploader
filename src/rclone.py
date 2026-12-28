@@ -59,7 +59,7 @@ class RcloneClient:
 
     def moveto(self, src: str | Path, dest: str) -> None:
         """Move a single file to exact remote path (deletes local source on success)."""
-        self._run(["moveto", str(src), dest])
+        self._run(["moveto", str(src), dest, "--drive-chunk-size", "32M"])
 
     def move_dir(self, src: str, dest: str) -> None:
         """Move a remote directory and remove any empty source directories left behind."""
