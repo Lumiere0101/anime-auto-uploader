@@ -36,6 +36,7 @@ def test_is_batch_post():
 
 def test_extract_anime_title_and_slug():
     assert extract_anime_title("FX Senshi Kurumi-chan Episode 9 Subtitle Indonesia") == "FX Senshi Kurumi-chan"
+    assert extract_anime_title("Spirit Circle Episode 7") == "Spirit Circle"
     assert extract_anime_slug("fx-senshi-kurumi-chan-episode-9") == "fx-senshi-kurumi-chan"
     assert extract_anime_slug("anime-x-episode-8-5") == "anime-x"
     assert extract_anime_slug("anime-x-ova") == "anime-x"

@@ -26,7 +26,7 @@ _SLUG_EP_SUFFIX = re.compile(
     re.IGNORECASE,
 )
 _TITLE_EP_SUFFIX = re.compile(
-    r"\s*(?:episode|ep|eps|ova|oad|ona|special|sp|movie|subtitle\s+indonesia|sub\s+indo).*$",
+    r"\s*\b(?:episode|ep|eps|ova|oad|ona|special|sp|movie|subtitle\s+indonesia|sub\s+indo)\b.*$",
     re.IGNORECASE,
 )
 

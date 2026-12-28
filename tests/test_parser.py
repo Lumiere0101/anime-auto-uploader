@@ -46,6 +46,32 @@ def test_parse_pixeldrain_queues_filters_and_prioritizes_mkv_over_mp4():
     assert q1080[1].container == "mp4"
 
 
+def test_parse_pixeldrain_queues_detects_mkv_heading_after_multiple_li():
+    html = """
+    <div class="download-eps">
+      <p><b>MKV</b></p>
+      <ul>
+        <li><strong>360p</strong> <a href="https://pixeldrain.com/u/mkv360aa">Pixeldrain</a></li>
+        <li><strong>480p</strong> <a href="https://pixeldrain.com/u/mkv480aa">Pixeldrain</a></li>
+        <li><strong>720p</strong> <a href="https://pixeldrain.com/u/mkv720aa">Pixeldrain</a></li>
+        <li><strong>1080p</strong> <a href="https://pixeldrain.com/u/mkv1080a">Pixeldrain</a></li>
+      </ul>
+      <p><b>MP4</b></p>
+      <ul>
+        <li><strong>MP4HD</strong> <a href="https://pixeldrain.com/u/mp4720aa">Pixeldrain</a></li>
+        <li><strong>FULLHD</strong> <a href="https://pixeldrain.com/u/mp41080a">Pixeldrain</a></li>
+      </ul>
+    </div>
+    """
+    queues = parse_pixeldrain_queues(html, target_resolutions=("720p", "1080p"))
+    assert queues["720p"][0].pd_id == "mkv720aa"
+    assert queues["720p"][0].container == "mkv"
+    assert queues["720p"][1].pd_id == "mp4720aa"
+    assert queues["720p"][1].container == "mp4"
+    assert queues["1080p"][0].pd_id == "mkv1080a"
+    assert queues["1080p"][0].container == "mkv"
+
+
 def test_parse_wp_post_skips_batch():
     batch_post = {
         "link": "https://samehadaku.casa/anime-batch/",

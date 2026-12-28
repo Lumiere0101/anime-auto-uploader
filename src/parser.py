@@ -85,23 +85,42 @@ def detect_container(text: str, heading_context: str = "") -> str:
 
 
 def _find_heading_context(tag: Any) -> str:
-    """Walk backwards from a download <li> or section to detect MKV/MP4 section label."""
-    parent = tag.find_parent(["div", "ul", "ol"])
-    for node in (tag, parent):
-        if node is None:
-            continue
-        prev = node.find_previous(["h1", "h2", "h3", "h4", "h5", "b", "strong", "div", "p"])
+    """Detect MKV/MP4 section label from the enclosing list/container, not sibling <li> tags."""
+    list_node = tag.find_parent(["ul", "ol"])
+    if list_node is not None:
+        # 1. Check previous siblings of <ul>/<ol> (e.g. <p><b>MKV</b></p>, <h3>MKV</h3>)
+        sib = list_node.find_previous_sibling()
         hops = 0
-        while prev is not None and hops < 3:
-            cls = " ".join(prev.get("class", [])).lower()
-            text = prev.get_text(" ", strip=True)
-            if text and len(text) <= 60:
+        while sib is not None and hops < 3:
+            text = sib.get_text(" ", strip=True)
+            if text and len(text) <= 80:
                 if _CONTAINER_MKV_RE.search(text) or _CONTAINER_MP4_RE.search(text):
                     return text
-                if "download" in cls or prev.name in {"h1", "h2", "h3", "h4", "h5"}:
-                    return text
-            prev = prev.find_previous(["h1", "h2", "h3", "h4", "h5", "b", "strong", "div", "p"])
+            sib = sib.find_previous_sibling()
             hops += 1
+
+        # 2. Check enclosing container's heading/text before the list
+        container = list_node.find_parent(["div", "section", "article"])
+        if container is not None:
+            for header in container.find_all(["h1", "h2", "h3", "h4", "h5", "p", "b", "strong"], limit=4):
+                if list_node in header.parents or header in list_node.descendants:
+                    continue
+                text = header.get_text(" ", strip=True)
+                if text and len(text) <= 80:
+                    if _CONTAINER_MKV_RE.search(text) or _CONTAINER_MP4_RE.search(text):
+                        return text
+
+    # 3. Fallback: check previous heading before the list node
+    anchor_node = list_node or tag
+    prev = anchor_node.find_previous(["h1", "h2", "h3", "h4", "h5", "p", "b", "strong"])
+    hops = 0
+    while prev is not None and hops < 5:
+        text = prev.get_text(" ", strip=True)
+        if text and len(text) <= 80:
+            if _CONTAINER_MKV_RE.search(text) or _CONTAINER_MP4_RE.search(text):
+                return text
+        prev = prev.find_previous(["h1", "h2", "h3", "h4", "h5", "p", "b", "strong"])
+        hops += 1
     return ""
 
 
