@@ -15,6 +15,7 @@ from src.config import Config
 from src.history import parse_history_text, upload_history_bundle
 from src.models import (
     build_episode_folder,
+    build_file_entry,
     build_output_filename,
     now_iso,
 )
@@ -457,19 +458,27 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                         if part_file.exists():
                             part_file.unlink(missing_ok=True)
 
+                    drive_file_id = rclone.get_file_id(remote_dest)
                     done_ts = now_iso(config.tz)
-                    record["files"][res] = {
-                        "filename": filename,
-                        "container": info.container,
-                        "pd_id": cand.pd_id,
-                        "size_bytes": size_bytes,
-                        "downloaded_at": done_ts,
-                    }
+                    record["files"][res] = build_file_entry(
+                        filename=filename,
+                        container=info.container,
+                        pd_id=cand.pd_id,
+                        size_bytes=size_bytes,
+                        downloaded_at=done_ts,
+                        drive_file_id=drive_file_id,
+                    )
                     seen_pd_ids[cand.pd_id] = f"{post.slug}:{res}"
                     summary["files_uploaded"] += 1
                     uploaded_for_res = True
                     dirty = True
-                    logger.info("Uploaded %s (%s, %d bytes)", remote_dest, info.container.upper(), size_bytes)
+                    logger.info(
+                        "Uploaded %s (%s, %d bytes, drive_file_id=%s)",
+                        remote_dest,
+                        info.container.upper(),
+                        size_bytes,
+                        drive_file_id or "null",
+                    )
                     break  # Max 1 successful file per resolution (no _alt2)
 
                 if halt_all:

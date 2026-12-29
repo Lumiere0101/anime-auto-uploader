@@ -66,3 +66,39 @@ def test_upload_commands_include_hardened_transfer_flags():
     assert "--contimeout" in moveto_cmd and "30s" in moveto_cmd
     assert "--retries" in moveto_cmd and "2" in moveto_cmd
     assert "--low-level-retries" in moveto_cmd and "3" in moveto_cmd
+
+
+def test_get_file_id_returns_drive_id_from_lsjson():
+    payload = json.dumps([
+        {
+            "Path": "Anime - Episode 01 [1080p].mkv",
+            "Name": "Anime - Episode 01 [1080p].mkv",
+            "Size": 450000000,
+            "IsDir": False,
+            "ID": "1AbCdEfGhIjKlMnOpQrStUvWxYz",
+        }
+    ])
+    fake_proc = subprocess.CompletedProcess(args=["rclone"], returncode=0, stdout=payload, stderr="")
+    client = RcloneClient()
+    with patch("subprocess.run", return_value=fake_proc) as mock_run:
+        file_id = client.get_file_id("gdrive:Anime_MKV/Anime/Episode 01/Anime - Episode 01 [1080p].mkv")
+
+    assert file_id == "1AbCdEfGhIjKlMnOpQrStUvWxYz"
+    called_cmd = mock_run.call_args[0][0]
+    assert called_cmd == ["rclone", "lsjson", "gdrive:Anime_MKV/Anime/Episode 01/Anime - Episode 01 [1080p].mkv"]
+
+
+def test_get_file_id_returns_none_when_missing_or_failed():
+    client = RcloneClient()
+    no_id_proc = subprocess.CompletedProcess(
+        args=["rclone"],
+        returncode=0,
+        stdout=json.dumps([{"Name": "a.mkv", "IsDir": False}]),
+        stderr="",
+    )
+    with patch("subprocess.run", return_value=no_id_proc):
+        assert client.get_file_id("gdrive:Anime_MKV/a.mkv") is None
+
+    err_proc = subprocess.CompletedProcess(args=["rclone"], returncode=1, stdout="", stderr="not found")
+    with patch("subprocess.run", return_value=err_proc):
+        assert client.get_file_id("gdrive:Anime_MKV/a.mkv") is None

@@ -152,6 +152,30 @@ def build_output_filename(
     return f"{sanitize_name(anime)} - {sanitize_name(episode_label)} [{resolution.lower()}].{ext}"
 
 
+def build_file_entry(
+    filename: str,
+    container: str,
+    pd_id: str,
+    size_bytes: int,
+    downloaded_at: str,
+    drive_file_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a Schema v2 ``files[res]`` metadata entry.
+
+    ``drive_file_id`` is optional and stored as ``None`` (JSON ``null``) when unavailable,
+    preserving full backward compatibility with existing history records.
+    """
+    cleaned_id = drive_file_id.strip() if isinstance(drive_file_id, str) and drive_file_id.strip() else None
+    return {
+        "filename": filename,
+        "container": container,
+        "pd_id": pd_id,
+        "size_bytes": size_bytes,
+        "downloaded_at": downloaded_at,
+        "drive_file_id": cleaned_id,
+    }
+
+
 def empty_history(active_base_url: str | None = None, updated_at: str | None = None) -> dict[str, Any]:
     """Create a fresh Schema v2 history document."""
     return {

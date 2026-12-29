@@ -3,6 +3,7 @@
 from src.models import (
     SCHEMA_VERSION,
     build_episode_folder,
+    build_file_entry,
     build_output_filename,
     empty_history,
     extract_anime_slug,
@@ -55,3 +56,37 @@ def test_empty_history_schema_v2():
     assert doc["active_base_url"] == "https://samehadaku.casa"
     assert doc["episodes"] == {}
     assert doc["seen_pd_ids"] == {}
+
+
+def test_build_file_entry_with_and_without_drive_file_id():
+    with_id = build_file_entry(
+        filename="Anime - Episode 01 [1080p].mkv",
+        container="mkv",
+        pd_id="abc12345",
+        size_bytes=524288000,
+        downloaded_at="2026-12-29T10:00:00+07:00",
+        drive_file_id="  1DriveFileIdXYZ  ",
+    )
+    assert with_id["drive_file_id"] == "1DriveFileIdXYZ"
+    assert with_id["filename"] == "Anime - Episode 01 [1080p].mkv"
+    assert with_id["size_bytes"] == 524288000
+
+    without_id = build_file_entry(
+        filename="Anime - Episode 01 [720p].mp4",
+        container="mp4",
+        pd_id="xyz98765",
+        size_bytes=210000000,
+        downloaded_at="2026-12-29T10:05:00+07:00",
+        drive_file_id=None,
+    )
+    assert without_id["drive_file_id"] is None
+
+    blank_id = build_file_entry(
+        filename="Anime - Episode 01 [720p].mp4",
+        container="mp4",
+        pd_id="xyz98765",
+        size_bytes=210000000,
+        downloaded_at="2026-12-29T10:05:00+07:00",
+        drive_file_id="   ",
+    )
+    assert blank_id["drive_file_id"] is None

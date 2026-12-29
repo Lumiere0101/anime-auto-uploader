@@ -142,3 +142,30 @@ class RcloneClient:
             return data if isinstance(data, list) else []
         except json.JSONDecodeError:
             return []
+
+    def get_file_id(self, remote_path: str) -> str | None:
+        """Retrieve Google Drive file ID for ``remote_path`` via ``rclone lsjson``.
+
+        Returns ``None`` if the remote does not expose an ``ID`` or the lookup fails,
+        so callers remain backward-compatible and never fail a completed upload.
+        """
+        try:
+            entries = self.lsjson(remote_path, recursive=False)
+        except RcloneError as exc:
+            logger.warning("rclone lsjson failed while resolving ID for %s: %s", remote_path, exc)
+            return None
+
+        target_name = remote_path.rsplit("/", 1)[-1]
+        fallback_id: str | None = None
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("IsDir"):
+                continue
+            raw_id = entry.get("ID")
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                continue
+            file_id = raw_id.strip()
+            if entry.get("Name") == target_name:
+                return file_id
+            if fallback_id is None:
+                fallback_id = file_id
+        return fallback_id
