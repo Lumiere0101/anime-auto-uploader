@@ -1,0 +1,68 @@
+"""Unit tests for src/rclone.py and Drive quota guard."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from unittest.mock import patch
+
+from src.main import is_drive_space_sufficient
+from src.rclone import UPLOAD_TRANSFER_FLAGS, RcloneClient
+
+GIB = 1024 ** 3
+
+
+def test_rclone_about_normal_quota():
+    payload = json.dumps({"total": 15 * GIB, "used": 10 * GIB, "free": 5 * GIB, "trashed": 0})
+    fake_proc = subprocess.CompletedProcess(args=["rclone"], returncode=0, stdout=payload, stderr="")
+    client = RcloneClient()
+    with patch("subprocess.run", return_value=fake_proc) as mock_run:
+        info = client.about("gdrive:Anime_MKV")
+    assert info == {"total": 15 * GIB, "used": 10 * GIB, "free": 5 * GIB, "trashed": 0}
+    called_cmd = mock_run.call_args[0][0]
+    assert called_cmd == ["rclone", "about", "gdrive:", "--json"]
+
+
+def test_rclone_about_shared_drive_with_none_free():
+    payload = json.dumps({"used": 4 * GIB, "free": None})
+    fake_proc = subprocess.CompletedProcess(args=["rclone"], returncode=0, stdout=payload, stderr="")
+    client = RcloneClient()
+    with patch("subprocess.run", return_value=fake_proc):
+        info = client.about("gdrive:Anime_MKV")
+    assert info["used"] == 4 * GIB
+    assert info["total"] is None
+    assert info["free"] is None
+
+
+def test_rclone_about_handles_failure_gracefully():
+    fake_proc = subprocess.CompletedProcess(args=["rclone"], returncode=1, stdout="", stderr="unsupported")
+    client = RcloneClient()
+    with patch("subprocess.run", return_value=fake_proc):
+        info = client.about("gdrive:Anime_MKV")
+    assert info == {"total": None, "used": None, "free": None, "trashed": None}
+
+
+def test_min_drive_free_gb_guard():
+    assert is_drive_space_sufficient({"free": int(1.5 * GIB)}, min_free_gb=2.0) is False
+    assert is_drive_space_sufficient({"free": int(2.5 * GIB)}, min_free_gb=2.0) is True
+    assert is_drive_space_sufficient({"free": None}, min_free_gb=2.0) is True
+    assert is_drive_space_sufficient(None, min_free_gb=2.0) is True
+
+
+def test_upload_commands_include_hardened_transfer_flags():
+    fake_proc = subprocess.CompletedProcess(args=["rclone"], returncode=0, stdout="", stderr="")
+    client = RcloneClient()
+    with patch("subprocess.run", return_value=fake_proc) as mock_run:
+        client.moveto("tmp/a.mkv", "gdrive:Anime_MKV/a.mkv")
+        moveto_cmd = mock_run.call_args[0][0]
+        client.copyto("tmp/meta.json", "gdrive:Anime_MKV/_meta/meta.json")
+        copyto_cmd = mock_run.call_args[0][0]
+
+    for cmd in (moveto_cmd, copyto_cmd):
+        for flag in UPLOAD_TRANSFER_FLAGS:
+            assert flag in cmd
+    assert "--drive-chunk-size" in moveto_cmd and "64M" in moveto_cmd
+    assert "--timeout" in moveto_cmd and "60s" in moveto_cmd
+    assert "--contimeout" in moveto_cmd and "30s" in moveto_cmd
+    assert "--retries" in moveto_cmd and "2" in moveto_cmd
+    assert "--low-level-retries" in moveto_cmd and "3" in moveto_cmd

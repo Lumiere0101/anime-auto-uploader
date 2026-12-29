@@ -1,4 +1,4 @@
-"""Pixeldrain metadata verification and safe download helpers."""
+"""Pixeldrain metadata verification, safe streaming download, and rate-limit circuit breaker."""
 
 from __future__ import annotations
 
@@ -13,10 +13,57 @@ logger = logging.getLogger(__name__)
 
 _PIXELDRAIN_API_BASE = "https://pixeldrain.com/api/file"
 _MIN_VIDEO_BYTES = 1024 * 1024  # 1 MiB sanity floor for anime episodes
+_RATE_LIMIT_MARKERS = (
+    "rate_limit",
+    "rate limit",
+    "bandwidth",
+    "too many requests",
+    "file_rate_limited",
+    "captcha",
+)
 
 
 class PixeldrainError(RuntimeError):
-    """Raised when a Pixeldrain file is missing, invalid, or an HTML error page."""
+    """Base error for Pixeldrain failures."""
+
+
+class PixeldrainDeadLinkError(PixeldrainError):
+    """Raised when a Pixeldrain file does not exist (HTTP 404/410) — safe to fallback."""
+
+
+class PixeldrainRateLimitError(PixeldrainError):
+    """Raised when Pixeldrain enforces a rate-limit or bandwidth cap (HTTP 429 / limit payload)."""
+
+
+@dataclass
+class RateLimitCircuitBreaker:
+    """Tracks consecutive Pixeldrain rate-limit events and opens after ``threshold`` hits."""
+
+    threshold: int = 3
+    base_backoff_seconds: float = 2.0
+    max_backoff_seconds: float = 16.0
+    consecutive_hits: int = 0
+    total_hits: int = 0
+
+    @property
+    def is_open(self) -> bool:
+        return self.consecutive_hits >= self.threshold
+
+    def record_success(self) -> None:
+        self.consecutive_hits = 0
+
+    def record_rate_limit(self) -> tuple[bool, float]:
+        """Record a rate-limit event.
+
+        Returns:
+            ``(opened, backoff_seconds)`` — ``backoff_seconds`` is 0.0 once the breaker opens.
+        """
+        self.consecutive_hits += 1
+        self.total_hits += 1
+        if self.is_open:
+            return True, 0.0
+        delay = min(self.base_backoff_seconds * (2 ** (self.consecutive_hits - 1)), self.max_backoff_seconds)
+        return False, delay
 
 
 @dataclass(frozen=True)
@@ -28,6 +75,15 @@ class PixeldrainInfo:
     size_bytes: int | None
     mime_type: str
     container: str  # "mkv" or "mp4"
+
+
+def _looks_like_rate_limit(status_code: int, body_snippet: str = "") -> bool:
+    if status_code == 429:
+        return True
+    lower = (body_snippet or "").lower()
+    if status_code in {403, 503} and any(m in lower for m in _RATE_LIMIT_MARKERS):
+        return True
+    return False
 
 
 def infer_container(
@@ -75,6 +131,18 @@ def fetch_file_info(
     except requests.RequestException as exc:
         raise PixeldrainError(f"Failed to query Pixeldrain info for {pd_id}: {exc}") from exc
 
+    body_text = ""
+    try:
+        body_text = resp.text[:400] if hasattr(resp, "text") and isinstance(resp.text, str) else ""
+    except Exception:
+        body_text = ""
+
+    if resp.status_code in {404, 410}:
+        raise PixeldrainDeadLinkError(f"Pixeldrain file missing (HTTP {resp.status_code}) for {pd_id}")
+    if _looks_like_rate_limit(resp.status_code, body_text):
+        raise PixeldrainRateLimitError(
+            f"Pixeldrain rate-limited info request (HTTP {resp.status_code}) for {pd_id}"
+        )
     if resp.status_code != 200:
         raise PixeldrainError(f"Pixeldrain info HTTP {resp.status_code} for {pd_id}")
 
@@ -88,7 +156,13 @@ def fetch_file_info(
         raise PixeldrainError(f"Invalid JSON info from Pixeldrain for {pd_id}") from exc
 
     if data.get("success") is False:
-        raise PixeldrainError(f"Pixeldrain reported failure for {pd_id}: {data.get('message')}")
+        val = str(data.get("value") or "").lower()
+        msg = str(data.get("message") or "")
+        if "not_found" in val:
+            raise PixeldrainDeadLinkError(f"Pixeldrain file not found for {pd_id}: {msg}")
+        if any(m in f"{val} {msg}".lower() for m in _RATE_LIMIT_MARKERS):
+            raise PixeldrainRateLimitError(f"Pixeldrain rate-limit for {pd_id}: {msg}")
+        raise PixeldrainError(f"Pixeldrain reported failure for {pd_id}: {msg}")
 
     name = str(data.get("name") or "")
     mime_type = str(data.get("mime_type") or "")
@@ -115,7 +189,8 @@ def download_file(
 ) -> int:
     """Stream-download a Pixeldrain file and validate it is not an HTML error page.
 
-    Returns the downloaded byte count. Removes partial file on any error.
+    Distinguishes dead links (404/410) from rate-limits (429 / bandwidth cap).
+    Removes partial file in ``finally`` on any error.
     """
     url = f"{_PIXELDRAIN_API_BASE}/{pd_id}?download"
     dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -125,7 +200,20 @@ def download_file(
     first_chunk_checked = False
     try:
         with session.get(url, stream=True, timeout=timeout) as resp:
+            if resp.status_code in {404, 410}:
+                raise PixeldrainDeadLinkError(
+                    f"Pixeldrain download missing (HTTP {resp.status_code}) for {pd_id}"
+                )
             if resp.status_code != 200:
+                snippet = ""
+                try:
+                    snippet = resp.text[:400] if hasattr(resp, "text") and isinstance(resp.text, str) else ""
+                except Exception:
+                    snippet = ""
+                if _looks_like_rate_limit(resp.status_code, snippet):
+                    raise PixeldrainRateLimitError(
+                        f"Pixeldrain download rate-limited (HTTP {resp.status_code}) for {pd_id}"
+                    )
                 raise PixeldrainError(f"Pixeldrain download HTTP {resp.status_code} for {pd_id}")
 
             content_type = (resp.headers.get("Content-Type") or "").lower()

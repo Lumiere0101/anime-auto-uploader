@@ -4,14 +4,24 @@ from pathlib import Path
 
 import pytest
 
-from src.pixeldrain import PixeldrainError, download_file, infer_container, is_html_signature
+from src.pixeldrain import (
+    PixeldrainDeadLinkError,
+    PixeldrainError,
+    PixeldrainRateLimitError,
+    RateLimitCircuitBreaker,
+    download_file,
+    fetch_file_info,
+    infer_container,
+    is_html_signature,
+)
 
 
 class _StreamResponse:
-    def __init__(self, status_code: int, content_type: str, chunks: list[bytes]) -> None:
+    def __init__(self, status_code: int, content_type: str, chunks: list[bytes], text: str = "") -> None:
         self.status_code = status_code
         self.headers = {"Content-Type": content_type}
         self._chunks = chunks
+        self.text = text
 
     def __enter__(self) -> "_StreamResponse":
         return self
@@ -61,3 +71,39 @@ def test_download_file_success(tmp_path: Path):
     size = download_file("abc12345", dest, session=session, expected_size=len(payload), min_bytes=16)
     assert size == len(payload)
     assert dest.exists()
+
+
+def test_dead_link_404_vs_rate_limit_429(tmp_path: Path):
+    dest = tmp_path / "video.mkv"
+    s404 = _FakeSession(_StreamResponse(404, "application/json", [], text='{"success":false,"value":"file_not_found"}'))
+    with pytest.raises(PixeldrainDeadLinkError):
+        fetch_file_info("dead1234", session=s404)
+    with pytest.raises(PixeldrainDeadLinkError):
+        download_file("dead1234", dest, session=s404)
+
+    s429 = _FakeSession(_StreamResponse(429, "application/json", [], text='{"success":false,"value":"file_rate_limited"}'))
+    with pytest.raises(PixeldrainRateLimitError):
+        fetch_file_info("lim12345", session=s429)
+    with pytest.raises(PixeldrainRateLimitError):
+        download_file("lim12345", dest, session=s429)
+
+
+def test_circuit_breaker_opens_on_3_consecutive_rate_limits():
+    cb = RateLimitCircuitBreaker(threshold=3, base_backoff_seconds=2.0)
+    assert cb.is_open is False
+
+    opened1, delay1 = cb.record_rate_limit()
+    assert opened1 is False and delay1 == 2.0
+
+    opened2, delay2 = cb.record_rate_limit()
+    assert opened2 is False and delay2 == 4.0
+
+    # A successful download resets consecutive hits
+    cb.record_success()
+    assert cb.consecutive_hits == 0
+
+    assert cb.record_rate_limit() == (False, 2.0)
+    assert cb.record_rate_limit() == (False, 4.0)
+    assert cb.record_rate_limit() == (True, 0.0)
+    assert cb.is_open is True
+    assert cb.total_hits == 5

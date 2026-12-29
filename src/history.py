@@ -1,4 +1,4 @@
-"""Schema v2 history management, rolling backups, last_run.json, and _INDEX.md."""
+"""Schema v2 history management, rolling backups, last_run.json, and mobile-friendly _INDEX.md."""
 
 from __future__ import annotations
 
@@ -6,13 +6,15 @@ import json
 import logging
 import os
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from src.models import SCHEMA_VERSION, empty_history, now_iso
 
 logger = logging.getLogger(__name__)
+
+_GIB = 1024 ** 3
 
 
 def atomic_write_text(path: Path, content: str) -> None:
@@ -72,20 +74,70 @@ def format_size_human(size_bytes: int | None) -> str:
         if val < 1024.0 or unit == units[-1]:
             if unit in {"B", "KB"}:
                 return f"{int(round(val))} {unit}"
-            return f"{val:.1f} {unit}"
+            return f"{val:.2f} {unit}" if unit in {"GB", "TB"} else f"{val:.1f} {unit}"
         val /= 1024.0
     return f"{size_bytes} B"
+
+
+def _format_drive_capacity(drive_info: dict[str, int | None] | None) -> str:
+    if not drive_info:
+        return "N/A"
+    used = drive_info.get("used")
+    total = drive_info.get("total")
+    free = drive_info.get("free")
+    if used is None and total is None and free is None:
+        return "Unlimited / Shared Drive"
+    used_str = format_size_human(used) if used is not None else "?"
+    total_str = format_size_human(total) if total is not None else "Unlimited"
+    free_str = f"{free / _GIB:.2f} GB" if free is not None else "N/A"
+    return f"{used_str} / {total_str} (Free: {free_str})"
+
+
+def _format_run_status(last_run: dict[str, Any] | None) -> str:
+    if not last_run:
+        return "OK"
+    if last_run.get("stopped_by_low_drive_space"):
+        return "PAUSED (Low Drive Space)"
+    if last_run.get("stopped_by_rate_limit"):
+        return "PAUSED (Pixeldrain Rate-Limit Circuit Breaker)"
+    if last_run.get("stopped_by_time_budget"):
+        return "PARTIAL (Time Budget Reached)"
+    if last_run.get("stopped_by_file_limit"):
+        return "PARTIAL (Max Files Limit Reached)"
+    if last_run.get("files_failed", 0) > 0:
+        return f"OK ({last_run.get('files_uploaded', 0)} uploaded, {last_run.get('files_failed', 0)} failed)"
+    return f"OK ({last_run.get('files_uploaded', 0)} uploaded)"
+
+
+def _format_short_wib(iso_ts: str | None) -> str:
+    if not iso_ts:
+        return "-"
+    try:
+        dt = datetime.fromisoformat(iso_ts)
+        return dt.strftime("%Y-%m-%d %H:%M WIB")
+    except ValueError:
+        return iso_ts
 
 
 def build_index_markdown(
     history: dict[str, Any],
     generated_at: str,
     target_resolutions: tuple[str, ...] = ("720p", "1080p"),
+    last_run: dict[str, Any] | None = None,
+    drive_info: dict[str, int | None] | None = None,
+    min_drive_free_gb: float = 2.0,
 ) -> str:
-    """Generate a compact, mobile-friendly ``_INDEX.md`` catalog."""
+    """Generate a mobile-friendly ``_INDEX.md`` dashboard for Google Drive."""
     episodes: dict[str, dict[str, Any]] = history.get("episodes", {})
     active_domain = history.get("active_base_url") or "-"
 
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for ep in episodes.values():
+        anime_name = str(ep.get("anime") or "Unknown")
+        grouped.setdefault(anime_name, []).append(ep)
+
+    total_anime = len(grouped)
+    total_episodes = len(episodes)
     total_files = sum(len(ep.get("files", {})) for ep in episodes.values())
     total_bytes = sum(
         int(f.get("size_bytes") or 0)
@@ -94,51 +146,91 @@ def build_index_markdown(
     )
 
     lines: list[str] = [
-        "# Anime Auto-Uploader Index",
+        "# Anime Auto-Uploader Dashboard",
         "",
-        f"- **Updated:** `{generated_at}`",
+        f"- **Last Update:** `{_format_short_wib(generated_at)}`",
         f"- **Active Mirror:** `{active_domain}`",
-        f"- **Target Resolutions:** `{', '.join(target_resolutions)}`",
-        f"- **Episodes Tracked:** `{len(episodes)}` | **Files:** `{total_files}` | **Total Size:** `{format_size_human(total_bytes)}`",
+        f"- **Last Run Status:** `{_format_run_status(last_run)}`",
+        f"- **Google Drive Capacity:** `{_format_drive_capacity(drive_info)}`",
+        f"- **Library:** `{total_anime}` Anime · `{total_episodes}` Episodes · `{total_files}` Files (`{format_size_human(total_bytes)}`)",
+        f"- **Target Resolutions:** `{', '.join(target_resolutions)}` (`MKV > MP4`)",
         "",
     ]
+
+    # Conditional Warning Banner
+    warnings: list[str] = []
+    free_bytes = drive_info.get("free") if drive_info else None
+    if (free_bytes is not None and free_bytes < min_drive_free_gb * _GIB) or (
+        last_run and last_run.get("stopped_by_low_drive_space")
+    ):
+        free_gb_str = f"{free_bytes / _GIB:.2f} GB" if free_bytes is not None else "unknown"
+        warnings.append(
+            f"**Low Google Drive Space:** Sisa ruang `{free_gb_str}` di bawah batas aman `{min_drive_free_gb:.1f} GB`. "
+            "Antrean download dihentikan sementara hingga ruang dikosongkan."
+        )
+    if last_run and last_run.get("stopped_by_rate_limit"):
+        warnings.append(
+            "**Pixeldrain Rate-Limit Circuit Breaker Open:** Terdeteksi 3x rate-limit beruntun. "
+            "Sisa antrean akan dilanjutkan otomatis pada jadwal cron berikutnya."
+        )
+    if last_run and last_run.get("stopped_by_time_budget"):
+        warnings.append(
+            "**Time-Budget Guard Triggered:** Run berhenti aman sebelum batas waktu runner agar metadata tersimpan. "
+            "Sisa episode dilanjutkan pada run berikutnya."
+        )
+
+    if warnings:
+        lines.append("> **PERHATIAN**")
+        for msg in warnings:
+            lines.append(f"> - {msg}")
+        lines.append("")
 
     if not episodes:
         lines.append("_Belum ada episode yang diunggah._")
         lines.append("")
         return "\n".join(lines)
 
-    # Recent updates section (top 10 by last_checked_at / completed_at)
-    sorted_recent = sorted(
-        episodes.items(),
-        key=lambda kv: str(kv[1].get("completed_at") or kv[1].get("last_checked_at") or ""),
-        reverse=True,
-    )
-    lines.extend(["## Update Terbaru", ""])
-    for _, ep in sorted_recent[:10]:
-        files = ep.get("files", {})
-        res_summary = ", ".join(
-            f"{res} ({files[res].get('container', '?').upper()}, {format_size_human(files[res].get('size_bytes'))})"
-            for res in sorted(files.keys())
-        ) or "belum ada file"
-        status = ep.get("status", "unknown")
-        lines.append(
-            f"- **{ep.get('anime', 'Unknown')}** — {ep.get('episode_label', '-')} "
-            f"[`{status}`] · {res_summary}"
-        )
+    # Latest Uploads (7 Days) - top 20 most recent uploaded files
+    recent_files: list[tuple[str, str, str, str, str, str]] = []
+    try:
+        ref_dt = datetime.fromisoformat(generated_at)
+        cutoff_dt = ref_dt - timedelta(days=7)
+    except ValueError:
+        cutoff_dt = None
+
+    for ep in episodes.values():
+        anime = str(ep.get("anime") or "Unknown")
+        ep_label = str(ep.get("episode_label") or "-")
+        for res, fmeta in ep.get("files", {}).items():
+            dl_at = str(fmeta.get("downloaded_at") or ep.get("completed_at") or ep.get("last_checked_at") or "")
+            if cutoff_dt is not None and dl_at:
+                try:
+                    dl_dt = datetime.fromisoformat(dl_at)
+                    if dl_dt.tzinfo is not None and cutoff_dt.tzinfo is not None and dl_dt < cutoff_dt:
+                        continue
+                except ValueError:
+                    pass
+            container = str(fmeta.get("container") or "?").upper()
+            size_str = format_size_human(fmeta.get("size_bytes"))
+            recent_files.append((dl_at, anime, ep_label, f"{res} {container}", size_str, _format_short_wib(dl_at)))
+
+    recent_files.sort(key=lambda row: row[0], reverse=True)
+    lines.extend(["## Latest Uploads (7 Days)", ""])
+    if recent_files:
+        lines.append("| Anime | Episode | Format | Size | Uploaded (WIB) |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for _, anime, ep_label, fmt, size_str, wib_str in recent_files[:20]:
+            lines.append(f"| {anime} | {ep_label} | `{fmt}` | {size_str} | {wib_str} |")
+    else:
+        lines.append("_Tidak ada file baru dalam 7 hari terakhir._")
     lines.append("")
 
-    # Full grouped catalog by anime
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for ep in episodes.values():
-        anime_name = str(ep.get("anime") or "Unknown")
-        grouped.setdefault(anime_name, []).append(ep)
-
-    lines.extend(["## Daftar Anime", ""])
+    # Catalog by Anime (alphabetical)
+    lines.extend(["## Catalog by Anime", ""])
     for anime_name in sorted(grouped.keys(), key=lambda s: s.lower()):
         lines.append(f"### {anime_name}")
         lines.append("")
-        lines.append("| Episode | Status | File & Ukuran |")
+        lines.append("| Episode | Status | Files |")
         lines.append("| --- | --- | --- |")
         ep_list = sorted(
             grouped[anime_name],
@@ -152,7 +244,7 @@ def build_index_markdown(
             files = ep.get("files", {})
             if files:
                 file_desc = " · ".join(
-                    f"{res} ({files[res].get('container', '?').upper()}, {format_size_human(files[res].get('size_bytes'))})"
+                    f"`{res} {str(files[res].get('container', '?')).upper()}` ({format_size_human(files[res].get('size_bytes'))})"
                     for res in sorted(files.keys())
                 )
             else:
@@ -187,6 +279,8 @@ def upload_history_bundle(
     tz: Any,
     target_resolutions: tuple[str, ...],
     backup_keep_days: int = 7,
+    drive_info: dict[str, int | None] | None = None,
+    min_drive_free_gb: float = 2.0,
 ) -> None:
     """Persist history, last_run.json, rolling daily backup, and _INDEX.md."""
     timestamp = now_iso(tz)
@@ -203,6 +297,9 @@ def upload_history_bundle(
         history=history,
         generated_at=timestamp,
         target_resolutions=target_resolutions,
+        last_run=last_run,
+        drive_info=drive_info,
+        min_drive_free_gb=min_drive_free_gb,
     )
     atomic_write_text(local_index, index_md)
 

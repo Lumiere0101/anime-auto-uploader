@@ -40,6 +40,7 @@ def test_prune_backup_names_keeps_latest_7():
 
 
 def test_build_index_markdown():
+    gib = 1024 ** 3
     history = {
         "schema_version": 2,
         "active_base_url": "https://samehadaku.casa",
@@ -51,14 +52,35 @@ def test_build_index_markdown():
                 "status": "complete",
                 "completed_at": "2026-12-29T03:00:00+07:00",
                 "files": {
-                    "720p": {"container": "mkv", "size_bytes": 150 * 1024 * 1024},
-                    "1080p": {"container": "mp4", "size_bytes": 320 * 1024 * 1024},
+                    "720p": {
+                        "container": "mkv",
+                        "size_bytes": 150 * 1024 * 1024,
+                        "downloaded_at": "2026-12-29T02:55:00+07:00",
+                    },
+                    "1080p": {
+                        "container": "mp4",
+                        "size_bytes": 320 * 1024 * 1024,
+                        "downloaded_at": "2026-12-29T03:00:00+07:00",
+                    },
                 },
             }
         },
     }
-    md = build_index_markdown(history, generated_at="2026-12-29T03:10:00+07:00")
+    md = build_index_markdown(
+        history,
+        generated_at="2026-12-29T03:10:00+07:00",
+        last_run={"files_uploaded": 2, "files_failed": 0, "stopped_by_rate_limit": True},
+        drive_info={"total": 15 * gib, "used": 13.5 * gib, "free": int(1.5 * gib)},
+        min_drive_free_gb=2.0,
+    )
+    assert "# Anime Auto-Uploader Dashboard" in md
     assert "https://samehadaku.casa" in md
+    assert "1.50 GB" in md
+    assert "PERHATIAN" in md
+    assert "Low Google Drive Space" in md
+    assert "Pixeldrain Rate-Limit Circuit Breaker Open" in md
+    assert "## Latest Uploads (7 Days)" in md
+    assert "## Catalog by Anime" in md
     assert "Anime A" in md
     assert "Episode 08" in md
     assert "MKV" in md

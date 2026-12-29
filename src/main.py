@@ -7,7 +7,6 @@ import logging
 import sys
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 import requests
@@ -25,11 +24,20 @@ from src.parser import (
     fetch_recent_episodes,
     parse_pixeldrain_queues,
 )
-from src.pixeldrain import PixeldrainError, download_file, fetch_file_info
+from src.pixeldrain import (
+    PixeldrainDeadLinkError,
+    PixeldrainError,
+    PixeldrainRateLimitError,
+    RateLimitCircuitBreaker,
+    download_file,
+    fetch_file_info,
+)
 from src.rclone import RcloneClient, RcloneError
 from src.resolver import resolve_active_domain
 
 logger = logging.getLogger("anime_auto_uploader")
+
+_GIB = 1024 ** 3
 
 
 def _configure_logging(verbose: bool = False) -> None:
@@ -45,6 +53,42 @@ def _should_stop(deadline_monotonic: float, uploaded_count: int, max_files: int)
     if uploaded_count >= max_files:
         return True
     return time.monotonic() >= deadline_monotonic
+
+
+def is_drive_space_sufficient(
+    drive_info: dict[str, int | None] | None,
+    min_free_gb: float,
+) -> bool:
+    """Return False only when Drive explicitly reports free bytes below ``min_free_gb``."""
+    if not drive_info:
+        return True
+    free_bytes = drive_info.get("free")
+    if free_bytes is None:
+        return True
+    return free_bytes >= int(min_free_gb * _GIB)
+
+
+def _query_drive_quota(rclone: RcloneClient, remote: str, dry_run: bool) -> dict[str, int | None]:
+    try:
+        info = rclone.about(remote)
+        free = info.get("free")
+        used = info.get("used")
+        total = info.get("total")
+        if free is not None or used is not None or total is not None:
+            logger.info(
+                "Drive quota (%s): used=%.2f GB, total=%s, free=%s",
+                remote,
+                (used or 0) / _GIB,
+                f"{total / _GIB:.2f} GB" if total is not None else "Unlimited",
+                f"{free / _GIB:.2f} GB" if free is not None else "N/A",
+            )
+        return info
+    except RcloneError as exc:
+        if dry_run:
+            logger.warning("[DRY-RUN] Could not query Drive quota: %s", exc)
+        else:
+            logger.warning("Could not query Drive quota: %s", exc)
+        return {"total": None, "used": None, "free": None, "trashed": None}
 
 
 def _ensure_episode_record(
@@ -103,6 +147,7 @@ def run(config: Config, max_episodes: int | None = None) -> int:
     rclone = RcloneClient()
     session = requests.Session()
     session.headers.update({"User-Agent": config.request_user_agent})
+    breaker = RateLimitCircuitBreaker(threshold=3, base_backoff_seconds=2.0)
 
     summary: dict[str, Any] = {
         "started_at": started_at,
@@ -110,12 +155,17 @@ def run(config: Config, max_episodes: int | None = None) -> int:
         "dry_run": config.dry_run,
         "active_base_url": None,
         "domain_source": None,
+        "drive_quota": None,
         "episodes_seen": 0,
         "episodes_skipped": 0,
         "files_uploaded": 0,
         "files_failed": 0,
+        "rate_limit_hits": 0,
         "stopped_by_time_budget": False,
         "stopped_by_file_limit": False,
+        "stopped_by_low_drive_space": False,
+        "stopped_by_rate_limit": False,
+        "warnings": [],
         "errors": [],
     }
 
@@ -132,7 +182,40 @@ def run(config: Config, max_episodes: int | None = None) -> int:
     history = parse_history_text(raw_history)
     dirty = False
 
-    # 2. Resolve active Samehadaku domain
+    # 2. Check Google Drive free space upfront
+    drive_info = _query_drive_quota(rclone, config.rclone_remote, dry_run=config.dry_run)
+    summary["drive_quota"] = drive_info
+
+    if not is_drive_space_sufficient(drive_info, config.min_drive_free_gb):
+        free_gb = (drive_info["free"] or 0) / _GIB
+        warn = (
+            f"Google Drive free space ({free_gb:.2f} GB) is below MIN_DRIVE_FREE_GB "
+            f"({config.min_drive_free_gb:.2f} GB); skipping downloads cleanly."
+        )
+        logger.warning("%s", warn)
+        summary["stopped_by_low_drive_space"] = True
+        summary["warnings"].append(warn)
+        summary["finished_at"] = now_iso(config.tz)
+        if not config.dry_run:
+            config.work_dir.mkdir(parents=True, exist_ok=True)
+            upload_history_bundle(
+                rclone=rclone,
+                history=history,
+                last_run=summary,
+                history_remote_path=config.history_remote_path,
+                last_run_remote_path=config.last_run_remote_path,
+                backups_remote_dir=config.backups_remote_dir,
+                index_remote_path=config.index_remote_path,
+                work_dir=config.work_dir,
+                tz=config.tz,
+                target_resolutions=config.target_resolutions,
+                backup_keep_days=config.backup_keep_days,
+                drive_info=drive_info,
+                min_drive_free_gb=config.min_drive_free_gb,
+            )
+        return 0
+
+    # 3. Resolve active Samehadaku domain
     try:
         active_base_url, domain_source = resolve_active_domain(
             entry_url=config.entry_url,
@@ -159,7 +242,7 @@ def run(config: Config, max_episodes: int | None = None) -> int:
         history["active_base_url"] = active_base_url
         dirty = True
 
-    # 3. Fetch recent non-batch episodes
+    # 4. Fetch recent non-batch episodes
     try:
         posts = fetch_recent_episodes(
             base_url=active_base_url,
@@ -188,9 +271,13 @@ def run(config: Config, max_episodes: int | None = None) -> int:
 
     config.work_dir.mkdir(parents=True, exist_ok=True)
     seen_pd_ids: dict[str, str] = history.setdefault("seen_pd_ids", {})
+    halt_all = False
 
     try:
         for post in posts:
+            if halt_all:
+                break
+
             if _should_stop(deadline_monotonic, summary["files_uploaded"], config.max_files_per_run):
                 if summary["files_uploaded"] >= config.max_files_per_run:
                     summary["stopped_by_file_limit"] = True
@@ -243,7 +330,7 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                 )
 
             for res in config.target_resolutions:
-                if _should_stop(deadline_monotonic, summary["files_uploaded"], config.max_files_per_run):
+                if halt_all or _should_stop(deadline_monotonic, summary["files_uploaded"], config.max_files_per_run):
                     break
 
                 if res in record["files"]:
@@ -253,6 +340,22 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                 if not candidates:
                     logger.debug("No %s Pixeldrain candidates for %s", res, post.slug)
                     continue
+
+                # Re-check Drive free space before downloading a new file
+                if not config.dry_run:
+                    drive_info = _query_drive_quota(rclone, config.rclone_remote, dry_run=False)
+                    summary["drive_quota"] = drive_info
+                    if not is_drive_space_sufficient(drive_info, config.min_drive_free_gb):
+                        free_gb = (drive_info["free"] or 0) / _GIB
+                        warn = (
+                            f"Stopping download queue: Drive free space ({free_gb:.2f} GB) "
+                            f"< MIN_DRIVE_FREE_GB ({config.min_drive_free_gb:.2f} GB)."
+                        )
+                        logger.warning("%s", warn)
+                        summary["stopped_by_low_drive_space"] = True
+                        summary["warnings"].append(warn)
+                        halt_all = True
+                        break
 
                 uploaded_for_res = False
                 for cand in candidates:
@@ -267,6 +370,22 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                             fallback_container=cand.container if cand.container in {"mkv", "mp4"} else "mkv",
                             timeout=config.http_timeout,
                         )
+                    except PixeldrainDeadLinkError as exc:
+                        logger.info("Dead link candidate %s (%s %s), trying next fallback: %s", cand.pd_id, post.slug, res, exc)
+                        continue
+                    except PixeldrainRateLimitError as exc:
+                        opened, backoff = breaker.record_rate_limit()
+                        summary["rate_limit_hits"] = breaker.total_hits
+                        logger.warning("Pixeldrain rate-limit on /info %s: %s", cand.pd_id, exc)
+                        if opened:
+                            warn = "Pixeldrain circuit breaker opened after 3 consecutive rate-limits; stopping run cleanly."
+                            logger.warning("%s", warn)
+                            summary["stopped_by_rate_limit"] = True
+                            summary["warnings"].append(warn)
+                            halt_all = True
+                            break
+                        time.sleep(backoff)
+                        continue
                     except PixeldrainError as exc:
                         logger.warning("Skipping candidate %s (%s %s): %s", cand.pd_id, post.slug, res, exc)
                         continue
@@ -300,7 +419,26 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                             expected_size=info.size_bytes,
                             timeout=config.download_timeout,
                         )
+                        breaker.record_success()
                         rclone.moveto(local_tmp, remote_dest)
+                    except PixeldrainDeadLinkError as exc:
+                        logger.info("Dead download link %s (%s %s), falling back: %s", cand.pd_id, post.slug, res, exc)
+                        continue
+                    except PixeldrainRateLimitError as exc:
+                        opened, backoff = breaker.record_rate_limit()
+                        summary["rate_limit_hits"] = breaker.total_hits
+                        summary["files_failed"] += 1
+                        summary["errors"].append(f"{post.slug}|{res}|{cand.pd_id}: {exc}")
+                        logger.warning("Pixeldrain rate-limit on download %s: %s", cand.pd_id, exc)
+                        if opened:
+                            warn = "Pixeldrain circuit breaker opened after 3 consecutive rate-limits; stopping run cleanly."
+                            logger.warning("%s", warn)
+                            summary["stopped_by_rate_limit"] = True
+                            summary["warnings"].append(warn)
+                            halt_all = True
+                            break
+                        time.sleep(backoff)
+                        continue
                     except (PixeldrainError, RcloneError, OSError) as exc:
                         logger.warning(
                             "Failed %s %s candidate pd_id=%s: %s",
@@ -313,7 +451,6 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                         summary["errors"].append(f"{post.slug}|{res}|{cand.pd_id}: {exc}")
                         continue
                     finally:
-                        # Guarantee cleanup of temp video file even on error
                         if local_tmp.exists():
                             local_tmp.unlink(missing_ok=True)
                         part_file = local_tmp.with_suffix(local_tmp.suffix + ".part")
@@ -335,6 +472,9 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                     logger.info("Uploaded %s (%s, %d bytes)", remote_dest, info.container.upper(), size_bytes)
                     break  # Max 1 successful file per resolution (no _alt2)
 
+                if halt_all:
+                    break
+
                 if not uploaded_for_res and candidates:
                     logger.warning("All candidates exhausted for %s [%s]", post.slug, res)
 
@@ -347,7 +487,10 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                 )
     finally:
         summary["finished_at"] = now_iso(config.tz)
-        if not config.dry_run and (dirty or raw_history is None):
+        if not config.dry_run:
+            # Refresh quota once at the end so _INDEX.md reflects post-upload free space
+            drive_info = _query_drive_quota(rclone, config.rclone_remote, dry_run=False)
+            summary["drive_quota"] = drive_info
             try:
                 upload_history_bundle(
                     rclone=rclone,
@@ -361,21 +504,24 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                     tz=config.tz,
                     target_resolutions=config.target_resolutions,
                     backup_keep_days=config.backup_keep_days,
+                    drive_info=drive_info,
+                    min_drive_free_gb=config.min_drive_free_gb,
                 )
                 logger.info("Saved metadata bundle (_meta/* and _INDEX.md) to %s", config.rclone_remote)
             except Exception as exc:
                 logger.error("Failed uploading metadata bundle: %s", exc)
                 summary["errors"].append(f"save_meta: {exc}")
                 return 1
-        elif config.dry_run:
+        else:
             logger.info("[DRY-RUN] Skipping metadata upload to %s", config.rclone_remote)
 
     logger.info(
-        "Run finished: seen=%d skipped=%d uploaded=%d failed=%d",
+        "Run finished: seen=%d skipped=%d uploaded=%d failed=%d rate_limits=%d",
         summary["episodes_seen"],
         summary["episodes_skipped"],
         summary["files_uploaded"],
         summary["files_failed"],
+        summary["rate_limit_hits"],
     )
     return 0
 
