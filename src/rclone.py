@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,19 +14,50 @@ logger = logging.getLogger(__name__)
 UPLOAD_TRANSFER_FLAGS: tuple[str, ...] = (
     "--drive-chunk-size",
     "64M",
+    "--drive-pacer-min-sleep",
+    "100ms",
     "--timeout",
     "60s",
     "--contimeout",
     "30s",
     "--retries",
-    "2",
+    "5",
+    "--retries-sleep",
+    "10s",
     "--low-level-retries",
-    "3",
+    "10",
+)
+
+_TRANSIENT_RCLONE_MARKERS: tuple[str, ...] = (
+    "ratelimitexceeded",
+    "rate_limit_exceeded",
+    "userratelimitexceeded",
+    "quota exceeded",
+    "too many requests",
+    "error 429",
+    "error 500",
+    "error 502",
+    "error 503",
+    "error 504",
+    "backenderror",
+    "internalerror",
+    "connection reset",
+    "i/o timeout",
 )
 
 
 class RcloneError(RuntimeError):
     """Raised when an rclone command exits with non-zero status."""
+
+
+class RcloneRateLimitError(RcloneError):
+    """Raised when rclone fails due to transient Google Drive API rate limits or 5xx errors."""
+
+
+def is_transient_rclone_error(stderr: str) -> bool:
+    """Return True if rclone stderr indicates a retryable Drive rate-limit or transient error."""
+    lower = (stderr or "").lower()
+    return any(marker in lower for marker in _TRANSIENT_RCLONE_MARKERS)
 
 
 def _remote_root(remote_path: str) -> str:
@@ -44,32 +76,67 @@ def _opt_int(value: Any) -> int | None:
 
 
 class RcloneClient:
-    """Thin subprocess wrapper around ``rclone``."""
+    """Thin subprocess wrapper around ``rclone`` with Drive rate-limit backoff retries."""
 
-    def __init__(self, binary: str = "rclone", timeout: int = 300) -> None:
+    def __init__(
+        self,
+        binary: str = "rclone",
+        timeout: int = 300,
+        max_retries: int = 5,
+        retry_base_sleep: float = 5.0,
+        retry_max_sleep: float = 45.0,
+    ) -> None:
         self.binary = binary
         self.timeout = timeout
+        self.max_retries = max(1, max_retries)
+        self.retry_base_sleep = max(0.0, retry_base_sleep)
+        self.retry_max_sleep = max(0.0, retry_max_sleep)
 
     def _run(self, args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
         cmd = [self.binary, *args]
         logger.debug("Running rclone: %s", " ".join(cmd))
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-                check=False,
-            )
-        except FileNotFoundError as exc:
-            raise RcloneError(f"rclone binary not found: {self.binary!r}") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise RcloneError(f"rclone timed out after {self.timeout}s: {' '.join(cmd)}") from exc
-        if check and proc.returncode != 0:
-            raise RcloneError(
-                f"rclone failed ({proc.returncode}): {' '.join(cmd)}\n{proc.stderr.strip()}"
-            )
-        return proc
+        last_proc: subprocess.CompletedProcess[str] | None = None
+
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout,
+                    check=False,
+                )
+            except FileNotFoundError as exc:
+                raise RcloneError(f"rclone binary not found: {self.binary!r}") from exc
+            except subprocess.TimeoutExpired as exc:
+                raise RcloneError(f"rclone timed out after {self.timeout}s: {' '.join(cmd)}") from exc
+
+            last_proc = proc
+            if proc.returncode == 0:
+                return proc
+
+            if is_transient_rclone_error(proc.stderr) and attempt < self.max_retries:
+                delay = min(self.retry_base_sleep * (2 ** (attempt - 1)), self.retry_max_sleep)
+                logger.warning(
+                    "rclone transient/rate-limit error on attempt %d/%d (%s); retrying in %.1fs",
+                    attempt,
+                    self.max_retries,
+                    args[0] if args else "cmd",
+                    delay,
+                )
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+
+            break
+
+        assert last_proc is not None
+        if check and last_proc.returncode != 0:
+            msg = f"rclone failed ({last_proc.returncode}): {' '.join(cmd)}\n{last_proc.stderr.strip()}"
+            if is_transient_rclone_error(last_proc.stderr):
+                raise RcloneRateLimitError(msg)
+            raise RcloneError(msg)
+        return last_proc
 
     def about(self, remote_path: str) -> dict[str, int | None]:
         """Query Drive quota via ``rclone about <remote:> --json``.

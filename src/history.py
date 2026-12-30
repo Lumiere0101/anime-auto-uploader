@@ -104,9 +104,14 @@ def _format_run_status(last_run: dict[str, Any] | None) -> str:
         return "PARTIAL (Time Budget Reached)"
     if last_run.get("stopped_by_file_limit"):
         return "PARTIAL (Max Files Limit Reached)"
-    if last_run.get("files_failed", 0) > 0:
-        return f"OK ({last_run.get('files_uploaded', 0)} uploaded, {last_run.get('files_failed', 0)} failed)"
-    return f"OK ({last_run.get('files_uploaded', 0)} uploaded)"
+    failed = int(last_run.get("files_failed", 0) or 0)
+    dead_skipped = int(last_run.get("dead_links_skipped", 0) or 0)
+    uploaded = int(last_run.get("files_uploaded", 0) or 0)
+    if failed > 0:
+        return f"OK ({uploaded} uploaded, {failed} failed)"
+    if dead_skipped > 0:
+        return f"OK ({uploaded} uploaded, {dead_skipped} dead/DMCA skipped)"
+    return f"OK ({uploaded} uploaded)"
 
 
 def _format_short_wib(iso_ts: str | None) -> str:
@@ -308,11 +313,14 @@ def upload_history_bundle(
     rclone.copyto(local_last_run, last_run_remote_path)
     rclone.copyto(local_index, index_remote_path)
 
-    # Daily rolling backup (one snapshot per date, keep last 7)
+    # Daily rolling backup (one snapshot per date, keep last 7) — best-effort so
+    # primary metadata updates never fail the whole workflow on transient Drive limits.
     backup_name = f"download_history_{date_tag}.json"
-    rclone.copyto(local_history, f"{backups_remote_dir.rstrip('/')}/{backup_name}")
-
-    entries = rclone.lsjson(backups_remote_dir, recursive=False)
-    names = [str(e.get("Name") or "") for e in entries if not e.get("IsDir")]
-    for old_name in prune_backup_names(names, keep_days=backup_keep_days):
-        rclone.deletefile(f"{backups_remote_dir.rstrip('/')}/{old_name}")
+    try:
+        rclone.copyto(local_history, f"{backups_remote_dir.rstrip('/')}/{backup_name}")
+        entries = rclone.lsjson(backups_remote_dir, recursive=False)
+        names = [str(e.get("Name") or "") for e in entries if not e.get("IsDir")]
+        for old_name in prune_backup_names(names, keep_days=backup_keep_days):
+            rclone.deletefile(f"{backups_remote_dir.rstrip('/')}/{old_name}")
+    except Exception as exc:
+        logger.warning("Daily rolling backup skipped due to Drive error: %s", exc)

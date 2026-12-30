@@ -12,8 +12,16 @@ SCHEMA_VERSION = 2
 _INVALID_FS_CHARS = re.compile(r'[\\/:*?"<>|]+')
 _MULTISPACE = re.compile(r"\s+")
 _BATCH_PATTERN = re.compile(r"\bbatch\b", re.IGNORECASE)
+_EP_RANGE_PATTERN = re.compile(
+    r"\b(?:episode|ep|eps)\s*[-.:]?\s*(\d+(?:\.\d+)?)\s*(?:[-–—~+&]|s/d|to)\s*(\d+(?:\.\d+)?)(?!\s*p\b)\b",
+    re.IGNORECASE,
+)
+_SLUG_EP_RANGE_PATTERN = re.compile(
+    r"(?:^|-)(?:episode|ep|eps)-(\d+)-(\d+)(?=-|$)",
+    re.IGNORECASE,
+)
 _EP_NUM_PATTERN = re.compile(
-    r"(?:episode|ep|eps)\s*[-.:]?\s*(\d+(?:\.\d+)?)",
+    r"\b(?:episode|ep|eps)\s*[-.:]?\s*(\d+(?:\.\d+)?)",
     re.IGNORECASE,
 )
 _SPECIAL_TAG_PATTERN = re.compile(
@@ -67,27 +75,60 @@ def is_batch_post(title: str = "", slug: str = "", url: str = "") -> bool:
     return bool(_BATCH_PATTERN.search(haystack))
 
 
+def _is_valid_episode_range(start: float, end: float) -> bool:
+    """Return True if ``(start, end)`` represents a plausible multi-episode release range."""
+    return end > start and (end - start) <= 12 and end < 1900
+
+
 def parse_episode_info(title: str, slug: str = "") -> tuple[float | None, str]:
-    """Parse episode number (supports decimals & OVA/Special) and human label.
+    """Parse episode number (supports ranges, decimals & OVA/Special) and human label.
 
     Examples:
-        "Anime Title Episode 8"     -> (8.0, "Episode 08")
-        "Anime Title Episode 8.5"   -> (8.5, "Episode 08.5")
-        "Anime Title Episode 100"   -> (100.0, "Episode 100")
-        "Anime Title OVA 2"         -> (2.0, "OVA 02")
-        "Anime Title OVA"           -> (None, "OVA")
+        "Anime Title Episode 8"       -> (8.0, "Episode 08")
+        "Anime Title Episode 8.5"     -> (8.5, "Episode 08.5")
+        "Anime Title Episode 1-2"     -> (1.0, "Episode 01-02")
+        "Anime Title Episode 12-13"   -> (12.0, "Episode 12-13")
+        "Anime Title Episode 100"     -> (100.0, "Episode 100")
+        "Anime Title OVA 2"           -> (2.0, "OVA 02")
+        "Anime Title OVA"             -> (None, "OVA")
     """
     source = (title or "").strip()
-    slug_fallback = (slug or "").replace("-", " ")
+    raw_slug = (slug or "").strip().lower()
+    slug_fallback = raw_slug.replace("-", " ")
 
-    for text in (source, slug_fallback):
-        match = _EP_NUM_PATTERN.search(text)
+    # 1. Explicit episode range in title (e.g. "Episode 1-2", "Episode 1+2", "Ep 12–13")
+    if source:
+        range_match = _EP_RANGE_PATTERN.search(source)
+        if range_match:
+            start = float(range_match.group(1))
+            end = float(range_match.group(2))
+            if _is_valid_episode_range(start, end):
+                return start, format_episode_range_label(start, end)
+
+    # 2. Single episode number in title (checked before slug range so "Episode 1.5" wins over slug "-1-5")
+    if source:
+        match = _EP_NUM_PATTERN.search(source)
         if match:
-            raw_num = match.group(1)
-            num = float(raw_num)
-            label = format_episode_label(num)
-            return num, label
+            num = float(match.group(1))
+            return num, format_episode_label(num)
 
+    # 3. Episode range in raw hyphenated slug (e.g. "monster-strike-meraxdeath-episode-1-2")
+    if raw_slug:
+        slug_range = _SLUG_EP_RANGE_PATTERN.search(raw_slug)
+        if slug_range:
+            start = float(slug_range.group(1))
+            end = float(slug_range.group(2))
+            if _is_valid_episode_range(start, end):
+                return start, format_episode_range_label(start, end)
+
+    # 4. Single episode number in slug fallback
+    if slug_fallback:
+        match = _EP_NUM_PATTERN.search(slug_fallback)
+        if match:
+            num = float(match.group(1))
+            return num, format_episode_label(num)
+
+    # 5. OVA / Special / Movie / Recap tags
     for text in (source, slug_fallback):
         match = _SPECIAL_TAG_PATTERN.search(text)
         if match:
@@ -109,13 +150,23 @@ def parse_episode_info(title: str, slug: str = "") -> tuple[float | None, str]:
     return None, "Episode 00"
 
 
-def format_episode_label(num: float) -> str:
-    """Format numeric episode with zero-padding while preserving decimals."""
+def _format_episode_number(num: float) -> str:
+    """Format a numeric episode value with two-digit zero-padding while preserving decimals."""
     if num.is_integer():
-        return f"Episode {int(num):02d}"
+        return f"{int(num):02d}"
     int_part = int(num)
     frac_str = f"{num:.6f}".rstrip("0").split(".")[1]
-    return f"Episode {int_part:02d}.{frac_str}"
+    return f"{int_part:02d}.{frac_str}"
+
+
+def format_episode_label(num: float) -> str:
+    """Format numeric episode with zero-padding while preserving decimals."""
+    return f"Episode {_format_episode_number(num)}"
+
+
+def format_episode_range_label(start: float, end: float) -> str:
+    """Format multi-episode range (e.g. 1, 2 -> 'Episode 01-02')."""
+    return f"Episode {_format_episode_number(start)}-{_format_episode_number(end)}"
 
 
 def extract_anime_title(title: str) -> str:

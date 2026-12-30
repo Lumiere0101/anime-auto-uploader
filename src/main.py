@@ -6,7 +6,7 @@ import argparse
 import logging
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import requests
@@ -17,10 +17,12 @@ from src.models import (
     build_episode_folder,
     build_file_entry,
     build_output_filename,
+    extract_anime_slug,
     now_iso,
 )
 from src.parser import (
     EpisodePost,
+    fetch_page_html_http,
     fetch_page_html_playwright,
     fetch_recent_episodes,
     parse_pixeldrain_queues,
@@ -29,11 +31,12 @@ from src.pixeldrain import (
     PixeldrainDeadLinkError,
     PixeldrainError,
     PixeldrainRateLimitError,
+    PixeldrainTakedownError,
     RateLimitCircuitBreaker,
     download_file,
     fetch_file_info,
 )
-from src.rclone import RcloneClient, RcloneError
+from src.rclone import RcloneClient, RcloneError, RcloneRateLimitError
 from src.resolver import resolve_active_domain
 
 logger = logging.getLogger("anime_auto_uploader")
@@ -117,10 +120,88 @@ def _ensure_episode_record(
         episodes[post.slug] = record
     else:
         record["source_url"] = post.url
-        record["folder"] = folder
         record.setdefault("files", {})
         record.setdefault("check_attempts", 0)
+        # Keep existing folder/label stable if files are already uploaded to Drive
+        # so 720p and 1080p stay in the same folder.
+        if not record["files"] or not record.get("folder"):
+            record["folder"] = folder
+            record["episode_label"] = post.episode_label
     return record
+
+
+def _collect_partial_recovery_posts(
+    history: dict[str, Any],
+    exclude_slugs: set[str],
+    active_base_url: str,
+    max_check_attempts: int,
+    partial_retry_days: int,
+    now: datetime,
+) -> list[EpisodePost]:
+    """Build recovery EpisodePost items for aged ``partial`` episodes outside WP API age window."""
+    if partial_retry_days <= 0:
+        return []
+
+    cutoff = now - timedelta(days=partial_retry_days)
+    origin = active_base_url.rstrip("/")
+    recovered: list[tuple[str, EpisodePost]] = []
+
+    for slug, record in history.get("episodes", {}).items():
+        if slug in exclude_slugs or not isinstance(record, dict):
+            continue
+        if record.get("status") != "partial":
+            continue
+        if int(record.get("check_attempts") or 0) >= max_check_attempts:
+            continue
+
+        # Check recency against last_checked_at or newest downloaded_at
+        timestamps: list[str] = []
+        if isinstance(record.get("last_checked_at"), str) and record["last_checked_at"]:
+            timestamps.append(record["last_checked_at"])
+        for fmeta in (record.get("files") or {}).values():
+            if isinstance(fmeta, dict) and isinstance(fmeta.get("downloaded_at"), str) and fmeta["downloaded_at"]:
+                timestamps.append(fmeta["downloaded_at"])
+
+        newest_ts = max(timestamps) if timestamps else ""
+        if newest_ts:
+            try:
+                dt = datetime.fromisoformat(newest_ts)
+                if dt.tzinfo is None and cutoff.tzinfo is not None:
+                    dt = dt.replace(tzinfo=cutoff.tzinfo)
+                elif dt.tzinfo is not None and cutoff.tzinfo is None:
+                    dt = dt.replace(tzinfo=None)
+                if dt < cutoff:
+                    continue
+            except ValueError:
+                pass
+
+        anime = str(record.get("anime") or "Unknown")
+        anime_slug = str(record.get("anime_slug") or extract_anime_slug(slug, anime_title=anime))
+        ep_num_raw = record.get("episode_num")
+        ep_num = float(ep_num_raw) if isinstance(ep_num_raw, (int, float)) and not isinstance(ep_num_raw, bool) else None
+        ep_label = str(record.get("episode_label") or "Episode 00")
+        url = f"{origin}/{slug.strip('/')}/"
+
+        recovered.append(
+            (
+                newest_ts,
+                EpisodePost(
+                    slug=slug,
+                    url=url,
+                    title=f"{anime} {ep_label}",
+                    anime=anime,
+                    anime_slug=anime_slug,
+                    episode_num=ep_num,
+                    episode_label=ep_label,
+                    content_html="",
+                    modified_at=None,
+                ),
+            )
+        )
+
+    # Newest partial episodes first
+    recovered.sort(key=lambda item: item[0], reverse=True)
+    return [post for _, post in recovered]
 
 
 def _update_episode_status(
@@ -159,8 +240,11 @@ def run(config: Config, max_episodes: int | None = None) -> int:
         "drive_quota": None,
         "episodes_seen": 0,
         "episodes_skipped": 0,
+        "partials_queued": 0,
+        "partials_recovered": 0,
         "files_uploaded": 0,
         "files_failed": 0,
+        "dead_links_skipped": 0,
         "rate_limit_hits": 0,
         "stopped_by_time_budget": False,
         "stopped_by_file_limit": False,
@@ -259,13 +343,34 @@ def run(config: Config, max_episodes: int | None = None) -> int:
         posts = []
 
     summary["episodes_seen"] = len(posts)
+    existing_episodes: dict[str, Any] = history.get("episodes", {})
+    recent_slugs = {p.slug for p in posts}
+    recovery_posts = _collect_partial_recovery_posts(
+        history=history,
+        exclude_slugs=recent_slugs,
+        active_base_url=active_base_url,
+        max_check_attempts=config.max_check_attempts,
+        partial_retry_days=config.partial_retry_days,
+        now=datetime.now(config.tz),
+    )
+    summary["partials_queued"] = len(recovery_posts)
+
+    # Prioritize brand-new releases first, then recent episodes, then aged partial recovery
+    ordered_posts = [
+        *(p for p in posts if p.slug not in existing_episodes),
+        *(p for p in posts if p.slug in existing_episodes),
+        *recovery_posts,
+    ]
     if max_episodes is not None and max_episodes > 0:
-        posts = posts[:max_episodes]
+        ordered_posts = ordered_posts[:max_episodes]
     logger.info(
-        "Found %d recent non-batch episode(s) (processing %d, MAX_AGE_DAYS=%d, targets=%s, dry_run=%s)",
+        "Found %d recent non-batch episode(s) + %d aged partial recovery candidate(s) "
+        "(processing %d, MAX_AGE_DAYS=%d, PARTIAL_RETRY_DAYS=%d, targets=%s, dry_run=%s)",
         summary["episodes_seen"],
-        len(posts),
+        summary["partials_queued"],
+        len(ordered_posts),
         config.max_age_days,
+        config.partial_retry_days,
         ",".join(config.target_resolutions),
         config.dry_run,
     )
@@ -273,9 +378,10 @@ def run(config: Config, max_episodes: int | None = None) -> int:
     config.work_dir.mkdir(parents=True, exist_ok=True)
     seen_pd_ids: dict[str, str] = history.setdefault("seen_pd_ids", {})
     halt_all = False
+    need_quota_refresh = False
 
     try:
-        for post in posts:
+        for post in ordered_posts:
             if halt_all:
                 break
 
@@ -296,9 +402,9 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                 summary["episodes_skipped"] += 1
                 continue
 
+            was_existing_partial = bool(existing and existing.get("status") == "partial")
             ts = now_iso(config.tz)
             record = _ensure_episode_record(history, post, timestamp=ts)
-            record["check_attempts"] = int(record.get("check_attempts") or 0) + 1
             record["last_checked_at"] = ts
             dirty = True
 
@@ -307,9 +413,22 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                 target_resolutions=config.target_resolutions,
             )
 
-            # Fallback to Playwright stealth if API HTML had no target links
+            # Fast direct HTTP fetch before launching Playwright Chromium
+            if not queues:
+                http_html = fetch_page_html_http(
+                    post.url,
+                    session=session,
+                    timeout=config.http_timeout,
+                )
+                if http_html:
+                    queues = parse_pixeldrain_queues(
+                        http_html,
+                        target_resolutions=config.target_resolutions,
+                    )
+
+            # Fallback to Playwright stealth only if both API HTML and direct HTTP had no target links
             if not queues and config.use_playwright_fallback:
-                logger.info("No Pixeldrain links in API HTML for %s; trying Playwright fallback.", post.slug)
+                logger.info("No Pixeldrain links in API/HTTP HTML for %s; trying Playwright fallback.", post.slug)
                 rendered_html = fetch_page_html_playwright(post.url, timeout=config.http_timeout)
                 if rendered_html:
                     queues = parse_pixeldrain_queues(
@@ -330,8 +449,12 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                     queue_desc,
                 )
 
+            had_transient_failure = False
+            stopped_mid_episode = False
+
             for res in config.target_resolutions:
                 if halt_all or _should_stop(deadline_monotonic, summary["files_uploaded"], config.max_files_per_run):
+                    stopped_mid_episode = True
                     break
 
                 if res in record["files"]:
@@ -342,10 +465,11 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                     logger.debug("No %s Pixeldrain candidates for %s", res, post.slug)
                     continue
 
-                # Re-check Drive free space before downloading a new file
-                if not config.dry_run:
+                # Re-check Drive free space only after a previous upload occurred
+                if not config.dry_run and need_quota_refresh:
                     drive_info = _query_drive_quota(rclone, config.rclone_remote, dry_run=False)
                     summary["drive_quota"] = drive_info
+                    need_quota_refresh = False
                     if not is_drive_space_sufficient(drive_info, config.min_drive_free_gb):
                         free_gb = (drive_info["free"] or 0) / _GIB
                         warn = (
@@ -356,6 +480,7 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                         summary["stopped_by_low_drive_space"] = True
                         summary["warnings"].append(warn)
                         halt_all = True
+                        stopped_mid_episode = True
                         break
 
                 uploaded_for_res = False
@@ -371,10 +496,16 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                             fallback_container=cand.container if cand.container in {"mkv", "mp4"} else "mkv",
                             timeout=config.http_timeout,
                         )
+                    except PixeldrainTakedownError as exc:
+                        summary["dead_links_skipped"] += 1
+                        logger.info("DMCA/legal takedown %s (%s %s), trying next fallback: %s", cand.pd_id, post.slug, res, exc)
+                        continue
                     except PixeldrainDeadLinkError as exc:
+                        summary["dead_links_skipped"] += 1
                         logger.info("Dead link candidate %s (%s %s), trying next fallback: %s", cand.pd_id, post.slug, res, exc)
                         continue
                     except PixeldrainRateLimitError as exc:
+                        had_transient_failure = True
                         opened, backoff = breaker.record_rate_limit()
                         summary["rate_limit_hits"] = breaker.total_hits
                         logger.warning("Pixeldrain rate-limit on /info %s: %s", cand.pd_id, exc)
@@ -384,6 +515,7 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                             summary["stopped_by_rate_limit"] = True
                             summary["warnings"].append(warn)
                             halt_all = True
+                            stopped_mid_episode = True
                             break
                         time.sleep(backoff)
                         continue
@@ -412,6 +544,7 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                         break
 
                     local_tmp = config.work_dir / filename
+                    abort_res_candidates = False
                     try:
                         size_bytes = download_file(
                             pd_id=cand.pd_id,
@@ -422,10 +555,16 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                         )
                         breaker.record_success()
                         rclone.moveto(local_tmp, remote_dest)
+                    except PixeldrainTakedownError as exc:
+                        summary["dead_links_skipped"] += 1
+                        logger.info("DMCA/legal takedown %s (%s %s), falling back: %s", cand.pd_id, post.slug, res, exc)
+                        continue
                     except PixeldrainDeadLinkError as exc:
+                        summary["dead_links_skipped"] += 1
                         logger.info("Dead download link %s (%s %s), falling back: %s", cand.pd_id, post.slug, res, exc)
                         continue
                     except PixeldrainRateLimitError as exc:
+                        had_transient_failure = True
                         opened, backoff = breaker.record_rate_limit()
                         summary["rate_limit_hits"] = breaker.total_hits
                         summary["files_failed"] += 1
@@ -437,10 +576,35 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                             summary["stopped_by_rate_limit"] = True
                             summary["warnings"].append(warn)
                             halt_all = True
+                            stopped_mid_episode = True
                             break
                         time.sleep(backoff)
                         continue
-                    except (PixeldrainError, RcloneError, OSError) as exc:
+                    except RcloneRateLimitError as exc:
+                        had_transient_failure = True
+                        abort_res_candidates = True
+                        logger.warning(
+                            "Drive rate-limit persisted after retries for %s %s pd_id=%s; deferring to next run: %s",
+                            post.slug,
+                            res,
+                            cand.pd_id,
+                            exc,
+                        )
+                        summary["files_failed"] += 1
+                        summary["errors"].append(f"{post.slug}|{res}|{cand.pd_id}: {exc}")
+                    except RcloneError as exc:
+                        had_transient_failure = True
+                        abort_res_candidates = True
+                        logger.warning(
+                            "Failed uploading %s %s pd_id=%s to Drive: %s",
+                            post.slug,
+                            res,
+                            cand.pd_id,
+                            exc,
+                        )
+                        summary["files_failed"] += 1
+                        summary["errors"].append(f"{post.slug}|{res}|{cand.pd_id}: {exc}")
+                    except (PixeldrainError, OSError) as exc:
                         logger.warning(
                             "Failed %s %s candidate pd_id=%s: %s",
                             post.slug,
@@ -458,6 +622,9 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                         if part_file.exists():
                             part_file.unlink(missing_ok=True)
 
+                    if abort_res_candidates:
+                        break
+
                     drive_file_id = rclone.get_file_id(remote_dest)
                     done_ts = now_iso(config.tz)
                     record["files"][res] = build_file_entry(
@@ -471,6 +638,7 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                     seen_pd_ids[cand.pd_id] = f"{post.slug}:{res}"
                     summary["files_uploaded"] += 1
                     uploaded_for_res = True
+                    need_quota_refresh = True
                     dirty = True
                     logger.info(
                         "Uploaded %s (%s, %d bytes, drive_file_id=%s)",
@@ -488,18 +656,24 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                     logger.warning("All candidates exhausted for %s [%s]", post.slug, res)
 
             if not config.dry_run:
+                all_done = all(res in record["files"] for res in config.target_resolutions)
+                if not all_done and not halt_all and not stopped_mid_episode and not had_transient_failure:
+                    record["check_attempts"] = int(record.get("check_attempts") or 0) + 1
                 _update_episode_status(
                     record=record,
                     target_resolutions=config.target_resolutions,
                     max_check_attempts=config.max_check_attempts,
                     timestamp=now_iso(config.tz),
                 )
+                if was_existing_partial and record.get("status") == "complete":
+                    summary["partials_recovered"] += 1
     finally:
         summary["finished_at"] = now_iso(config.tz)
         if not config.dry_run:
-            # Refresh quota once at the end so _INDEX.md reflects post-upload free space
-            drive_info = _query_drive_quota(rclone, config.rclone_remote, dry_run=False)
-            summary["drive_quota"] = drive_info
+            # Refresh quota at the end only when files were uploaded so we save Drive API calls
+            if summary["files_uploaded"] > 0:
+                drive_info = _query_drive_quota(rclone, config.rclone_remote, dry_run=False)
+                summary["drive_quota"] = drive_info
             try:
                 upload_history_bundle(
                     rclone=rclone,
@@ -525,11 +699,13 @@ def run(config: Config, max_episodes: int | None = None) -> int:
             logger.info("[DRY-RUN] Skipping metadata upload to %s", config.rclone_remote)
 
     logger.info(
-        "Run finished: seen=%d skipped=%d uploaded=%d failed=%d rate_limits=%d",
+        "Run finished: seen=%d skipped=%d partials_recovered=%d uploaded=%d failed=%d dead_skipped=%d rate_limits=%d",
         summary["episodes_seen"],
         summary["episodes_skipped"],
+        summary["partials_recovered"],
         summary["files_uploaded"],
         summary["files_failed"],
+        summary["dead_links_skipped"],
         summary["rate_limit_hits"],
     )
     return 0

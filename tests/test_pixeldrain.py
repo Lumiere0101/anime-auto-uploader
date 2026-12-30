@@ -8,6 +8,7 @@ from src.pixeldrain import (
     PixeldrainDeadLinkError,
     PixeldrainError,
     PixeldrainRateLimitError,
+    PixeldrainTakedownError,
     RateLimitCircuitBreaker,
     download_file,
     fetch_file_info,
@@ -86,6 +87,20 @@ def test_dead_link_404_vs_rate_limit_429(tmp_path: Path):
         fetch_file_info("lim12345", session=s429)
     with pytest.raises(PixeldrainRateLimitError):
         download_file("lim12345", dest, session=s429)
+
+    s451 = _FakeSession(
+        _StreamResponse(
+            451,
+            "application/json",
+            [],
+            text='{"success":false,"value":"unavailable_for_legal_reasons","message":"takedown report"}',
+        )
+    )
+    with pytest.raises(PixeldrainTakedownError):
+        fetch_file_info("dmca1234", session=s451)
+    with pytest.raises(PixeldrainTakedownError):
+        download_file("dmca1234", dest, session=s451)
+    assert issubclass(PixeldrainTakedownError, PixeldrainDeadLinkError)
 
 
 def test_circuit_breaker_opens_on_3_consecutive_rate_limits():

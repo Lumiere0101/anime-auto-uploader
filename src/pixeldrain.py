@@ -31,6 +31,10 @@ class PixeldrainDeadLinkError(PixeldrainError):
     """Raised when a Pixeldrain file does not exist (HTTP 404/410) — safe to fallback."""
 
 
+class PixeldrainTakedownError(PixeldrainDeadLinkError):
+    """Raised when a Pixeldrain file is blocked for legal/DMCA reasons (HTTP 451)."""
+
+
 class PixeldrainRateLimitError(PixeldrainError):
     """Raised when Pixeldrain enforces a rate-limit or bandwidth cap (HTTP 429 / limit payload)."""
 
@@ -139,6 +143,8 @@ def fetch_file_info(
 
     if resp.status_code in {404, 410}:
         raise PixeldrainDeadLinkError(f"Pixeldrain file missing (HTTP {resp.status_code}) for {pd_id}")
+    if resp.status_code == 451:
+        raise PixeldrainTakedownError(f"Pixeldrain file removed for legal/DMCA reasons (HTTP 451) for {pd_id}")
     if _looks_like_rate_limit(resp.status_code, body_text):
         raise PixeldrainRateLimitError(
             f"Pixeldrain rate-limited info request (HTTP {resp.status_code}) for {pd_id}"
@@ -160,6 +166,8 @@ def fetch_file_info(
         msg = str(data.get("message") or "")
         if "not_found" in val:
             raise PixeldrainDeadLinkError(f"Pixeldrain file not found for {pd_id}: {msg}")
+        if "unavailable_for_legal_reasons" in val or "takedown" in f"{val} {msg}".lower():
+            raise PixeldrainTakedownError(f"Pixeldrain legal/DMCA takedown for {pd_id}: {msg}")
         if any(m in f"{val} {msg}".lower() for m in _RATE_LIMIT_MARKERS):
             raise PixeldrainRateLimitError(f"Pixeldrain rate-limit for {pd_id}: {msg}")
         raise PixeldrainError(f"Pixeldrain reported failure for {pd_id}: {msg}")
@@ -203,6 +211,10 @@ def download_file(
             if resp.status_code in {404, 410}:
                 raise PixeldrainDeadLinkError(
                     f"Pixeldrain download missing (HTTP {resp.status_code}) for {pd_id}"
+                )
+            if resp.status_code == 451:
+                raise PixeldrainTakedownError(
+                    f"Pixeldrain download removed for legal/DMCA reasons (HTTP 451) for {pd_id}"
                 )
             if resp.status_code != 200:
                 snippet = ""

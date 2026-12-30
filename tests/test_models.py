@@ -29,6 +29,30 @@ def test_parse_episode_info_integers_decimals_and_ova():
     assert parse_episode_info("Anime X Special 3") == (3.0, "Special 03")
 
 
+def test_parse_episode_info_ranges_and_guards():
+    assert parse_episode_info("Monster Strike: Mera×Death Episode 1-2") == (1.0, "Episode 01-02")
+    assert parse_episode_info(
+        "Monster Strike: Mera×Death Episode 1-2 [END]",
+        slug="monster-strike-meraxdeath-episode-1-2",
+    ) == (1.0, "Episode 01-02")
+    assert parse_episode_info("Anime X Episode 12-13 Subtitle Indonesia") == (12.0, "Episode 12-13")
+    assert parse_episode_info("Anime X Ep 1+2") == (1.0, "Episode 01-02")
+    assert parse_episode_info("Anime X Episode 1–2") == (1.0, "Episode 01-02")
+    assert parse_episode_info("Anime X Episode 1 & 2") == (1.0, "Episode 01-02")
+    assert parse_episode_info("Anime X Episode 100-101") == (100.0, "Episode 100-101")
+    # Slug fallback when title lacks episode numbers
+    assert parse_episode_info(
+        "Monster Strike: Mera×Death",
+        slug="monster-strike-meraxdeath-episode-1-2",
+    ) == (1.0, "Episode 01-02")
+    # False-positive guards (resolutions, years, decimals)
+    assert parse_episode_info("Anime X Episode 1 - 720p") == (1.0, "Episode 01")
+    assert parse_episode_info("Anime X Episode 12 - 1080p") == (12.0, "Episode 12")
+    assert parse_episode_info("Anime X Episode 1 - 2026") == (1.0, "Episode 01")
+    assert parse_episode_info("Anime X Episode 1.5 Subtitle Indonesia", slug="anime-x-episode-1-5") == (1.5, "Episode 01.5")
+    assert parse_episode_info("Anime X Episode 5.5 Subtitle Indonesia", slug="anime-x-episode-5-5") == (5.5, "Episode 05.5")
+
+
 def test_is_batch_post():
     assert is_batch_post(title="Anime X Episode 1-12 Batch Subtitle Indonesia") is True
     assert is_batch_post(slug="anime-x-batch-sub-indo") is True

@@ -2,10 +2,10 @@ name: Anime Auto Uploader (v2)
 
 on:
   schedule:
-    # 21:10–06:10 WIB setiap 1 jam (offset :10 menghindari antrean padat menit :00)
-    - cron: "10 14-23 * * *"
-    # Catch-up siang 13:10 WIB untuk episode yang telat upload
-    - cron: "10 6 * * *"
+    # 21:23–06:23 WIB setiap 1 jam (menit :23 menghindari antrean padat :00/:10/:30)
+    - cron: "23 14-23 * * *"
+    # Catch-up pagi–sore WIB setiap 3 jam (09:23, 12:23, 15:23, 18:23 WIB)
+    - cron: "23 2,5,8,11 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -30,6 +30,7 @@ jobs:
       ENTRY_URL: "https://samehadaku.care"
       RCLONE_REMOTE: "gdrive:Anime_MKV"
       MAX_AGE_DAYS: "7"
+      PARTIAL_RETRY_DAYS: "21"
       MAX_FILES_PER_RUN: "60"
       MAX_RUNTIME_MINUTES: "35"
       MIN_DRIVE_FREE_GB: "2.0"

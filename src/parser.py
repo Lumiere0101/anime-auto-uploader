@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -332,6 +333,46 @@ def fetch_recent_episodes(
             break
 
     return episodes
+
+
+def fetch_page_html_http(
+    url: str,
+    session: requests.Session,
+    timeout: int = 30,
+) -> str | None:
+    """Fetch an episode page via direct HTTP before falling back to Playwright.
+
+    Returns ``None`` on HTTP/network errors or when a Cloudflare challenge page
+    is detected so the caller can seamlessly fall back to Playwright stealth.
+    """
+    parsed = urlparse(url)
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+    if origin:
+        headers["Referer"] = f"{origin}/"
+
+    try:
+        resp = session.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+    except requests.RequestException as exc:
+        logger.debug("Direct HTTP page fetch failed for %s: %s", url, exc)
+        return None
+
+    if resp.status_code != 200 or not resp.text:
+        logger.debug("Direct HTTP page fetch returned HTTP %d for %s", resp.status_code, url)
+        return None
+
+    head_lower = resp.text[:4096].lower()
+    if (
+        "<title>just a moment" in head_lower
+        or "<title>attention required" in head_lower
+        or "cf-browser-verification" in head_lower
+    ):
+        logger.debug("Direct HTTP page fetch hit Cloudflare challenge for %s", url)
+        return None
+
+    return resp.text
 
 
 def fetch_page_html_playwright(url: str, timeout: int = 30) -> str | None:

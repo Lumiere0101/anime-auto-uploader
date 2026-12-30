@@ -40,6 +40,7 @@ class Config:
     max_runtime_minutes: int = 35
     max_check_attempts: int = 8
     max_api_pages: int = 15
+    partial_retry_days: int = 21
     min_drive_free_gb: float = 2.0
     target_resolutions: tuple[str, ...] = ("720p", "1080p")
     timezone_name: str = "Asia/Jakarta"
@@ -91,6 +92,7 @@ class Config:
             max_runtime_minutes=int(os.getenv("MAX_RUNTIME_MINUTES", "35")),
             max_check_attempts=int(os.getenv("MAX_CHECK_ATTEMPTS", "8")),
             max_api_pages=int(os.getenv("MAX_API_PAGES", "15")),
+            partial_retry_days=int(os.getenv("PARTIAL_RETRY_DAYS", "21")),
             min_drive_free_gb=float(os.getenv("MIN_DRIVE_FREE_GB", "2.0")),
             target_resolutions=_parse_resolutions(os.getenv("TARGET_RESOLUTIONS", "720p,1080p")),
             timezone_name=os.getenv("TIMEZONE", "Asia/Jakarta").strip() or "Asia/Jakarta",
