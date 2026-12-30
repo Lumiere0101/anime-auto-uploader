@@ -193,6 +193,11 @@ def is_valid_wp_mirror(
 
 def _fetch_html_with_playwright(entry_url: str, timeout: int = 30) -> str | None:
     """Optional Playwright stealth fallback when ENTRY_URL is JS/CF gated."""
+    from src.parser import ensure_playwright_ready
+
+    if not ensure_playwright_ready():
+        logger.warning("Playwright not installed; skipping stealth fallback for %s", entry_url)
+        return None
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:

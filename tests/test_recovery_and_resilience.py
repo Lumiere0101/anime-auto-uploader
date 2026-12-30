@@ -321,3 +321,54 @@ def test_upload_history_bundle_survives_optional_backup_failure(tmp_path: Path):
     assert fake_rclone.copyto.call_count == 4
     index_text = (tmp_path / "_INDEX.md").read_text(encoding="utf-8")
     assert "OK (0 uploaded, 4 dead/DMCA skipped)" in index_text
+
+
+def test_fast_exit_skips_drive_metadata_rewrite_when_nothing_actionable(tmp_path: Path):
+    cfg = _make_config(tmp_path, use_playwright_fallback=False)
+    initial_history = {
+        "schema_version": 2,
+        "active_base_url": "https://samehadaku.casa",
+        "updated_at": "2026-12-30T21:00:00+07:00",
+        "episodes": {
+            "already-done-ep-1": {
+                "anime": "Already Done",
+                "anime_slug": "already-done",
+                "episode_num": 1.0,
+                "episode_label": "Episode 01",
+                "folder": "Already Done/Episode 01",
+                "status": "complete",
+                "files": {"720p": {}, "1080p": {}},
+                "check_attempts": 1,
+                "last_checked_at": "2026-12-30T21:00:00+07:00",
+            }
+        },
+        "seen_pd_ids": {},
+    }
+    post = EpisodePost(
+        slug="already-done-ep-1",
+        url="https://samehadaku.casa/already-done-ep-1/",
+        title="Already Done Episode 1",
+        anime="Already Done",
+        anime_slug="already-done",
+        episode_num=1.0,
+        episode_label="Episode 01",
+        content_html="",
+        modified_at=None,
+    )
+
+    fake_rclone = MagicMock()
+    fake_rclone.read_text.return_value = json.dumps(initial_history)
+    fake_rclone.about.return_value = {"total": 100 * 1024**3, "used": 10 * 1024**3, "free": 90 * 1024**3, "trashed": 0}
+
+    with (
+        patch("src.main.RcloneClient", return_value=fake_rclone),
+        patch("src.main.resolve_active_domain", return_value=("https://samehadaku.casa", "cached_history")),
+        patch("src.main.fetch_recent_episodes", return_value=[post]),
+        patch("src.main.upload_history_bundle") as mock_upload_bundle,
+    ):
+        rc = run(cfg)
+
+    assert rc == 0
+    mock_upload_bundle.assert_not_called()
+    assert fake_rclone.about.call_count == 1
+

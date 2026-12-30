@@ -2,10 +2,10 @@ name: Anime Auto Uploader (v2)
 
 on:
   schedule:
-    # 21:23–06:23 WIB setiap 1 jam (menit :23 menghindari antrean padat :00/:10/:30)
-    - cron: "23 14-23 * * *"
-    # Catch-up pagi–sore WIB setiap 3 jam (09:23, 12:23, 15:23, 18:23 WIB)
-    - cron: "23 2,5,8,11 * * *"
+    # 4x malam–dini hari WIB (21:23, 00:23, 03:23, 06:23 WIB) di jam rilis puncak
+    - cron: "23 14,17,20,23 * * *"
+    # 1x catch-up siang (13:23 WIB) — total 5x/hari (~150 run/bulan)
+    - cron: "23 6 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -24,18 +24,19 @@ permissions:
 jobs:
   upload:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 15
 
     env:
       ENTRY_URL: "https://samehadaku.care"
       RCLONE_REMOTE: "gdrive:Anime_MKV"
       MAX_AGE_DAYS: "7"
       PARTIAL_RETRY_DAYS: "21"
-      MAX_FILES_PER_RUN: "60"
-      MAX_RUNTIME_MINUTES: "35"
+      MAX_FILES_PER_RUN: "12"
+      MAX_RUNTIME_MINUTES: "11"
       MIN_DRIVE_FREE_GB: "2.0"
       TARGET_RESOLUTIONS: "720p,1080p"
       TIMEZONE: "Asia/Jakarta"
+      LAZY_INSTALL_PLAYWRIGHT: "true"
       DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
 
     steps:
@@ -47,22 +48,34 @@ jobs:
         with:
           python-version: "3.11"
           cache: "pip"
+          cache-dependency-path: "requirements.txt"
 
-      - name: Install dependencies
+      - name: Install lightweight dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install --no-deps -e .
-          playwright install --with-deps chromium
+          pip install -q -r requirements.txt
+          pip install -q --no-deps -e .
 
-      - name: Install rclone
+      - name: Cache rclone binary
+        id: cache-rclone
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/rclone
+          key: rclone-linux-amd64-v1
+
+      - name: Install rclone binary (if not cached)
+        if: steps.cache-rclone.outputs.cache-hit != 'true'
         run: |
-          curl -fsSL https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.local/bin /tmp/rclone-dl
+          curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone-dl/rclone.zip
+          unzip -qj /tmp/rclone-dl/rclone.zip "*/rclone" -d ~/.local/bin
+          chmod +x ~/.local/bin/rclone
+          rm -rf /tmp/rclone-dl
 
-      - name: Configure rclone
+      - name: Add rclone to PATH & configure
         env:
           RCLONE_CONF_B64: ${{ secrets.RCLONE_CONF_B64 }}
         run: |
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           if [ -z "${RCLONE_CONF_B64:-}" ]; then
             echo "::error::Secret RCLONE_CONF_B64 is empty or not configured."
             exit 1

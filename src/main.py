@@ -379,9 +379,28 @@ def run(config: Config, max_episodes: int | None = None) -> int:
     seen_pd_ids: dict[str, str] = history.setdefault("seen_pd_ids", {})
     halt_all = False
     need_quota_refresh = False
+    fast_exit = False
+
+    # Fast-exit guard: if nothing is new or partial and history/domain didn't change,
+    # skip rewriting unchanged metadata files to Google Drive (~45s saved per no-op run).
+    has_actionable = any(
+        not (
+            (ep := history.get("episodes", {}).get(post.slug))
+            and ep.get("status") in {"complete", "stale"}
+        )
+        for post in ordered_posts
+    )
+    if not has_actionable and not dirty and not summary["errors"]:
+        summary["episodes_skipped"] = len(ordered_posts)
+        fast_exit = True
+        logger.info(
+            "Fast-exit: 0 new or partial episodes to process (seen=%d, skipped=%d); skipping Drive metadata rewrite.",
+            summary["episodes_seen"],
+            summary["episodes_skipped"],
+        )
 
     try:
-        for post in ordered_posts:
+        for post in ([] if fast_exit else ordered_posts):
             if halt_all:
                 break
 
@@ -669,7 +688,7 @@ def run(config: Config, max_episodes: int | None = None) -> int:
                     summary["partials_recovered"] += 1
     finally:
         summary["finished_at"] = now_iso(config.tz)
-        if not config.dry_run:
+        if not config.dry_run and not fast_exit:
             # Refresh quota at the end only when files were uploaded so we save Drive API calls
             if summary["files_uploaded"] > 0:
                 drive_info = _query_drive_quota(rclone, config.rclone_remote, dry_run=False)

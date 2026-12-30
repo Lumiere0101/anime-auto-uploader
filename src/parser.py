@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
+import subprocess
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -375,8 +378,54 @@ def fetch_page_html_http(
     return resp.text
 
 
+_PLAYWRIGHT_LAZY_ATTEMPTED = False
+
+
+def ensure_playwright_ready() -> bool:
+    """Ensure Playwright + Chromium are available, installing lazily on demand if enabled.
+
+    Avoids paying the 15-40s Chromium installation cost on every CI run when direct HTTP works.
+    """
+    global _PLAYWRIGHT_LAZY_ATTEMPTED
+    try:
+        import playwright.sync_api  # noqa: F401
+        return True
+    except ImportError:
+        pass
+
+    lazy_enabled = os.getenv("LAZY_INSTALL_PLAYWRIGHT", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if not lazy_enabled or _PLAYWRIGHT_LAZY_ATTEMPTED:
+        return False
+
+    _PLAYWRIGHT_LAZY_ATTEMPTED = True
+    logger.info("Direct HTTP blocked; lazily installing Playwright + Chromium on demand...")
+    try:
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "playwright>=1.44.0", "playwright-stealth>=1.0.6"],
+            check=True,
+            timeout=180,
+        )
+        subprocess.run(
+            [sys.executable, "-m", "playwright", "install", "chromium"],
+            check=True,
+            timeout=240,
+        )
+        return True
+    except Exception as exc:
+        logger.warning("Lazy Playwright installation failed: %s", exc)
+        return False
+
+
 def fetch_page_html_playwright(url: str, timeout: int = 30) -> str | None:
     """Fallback to Playwright stealth to render dynamic episode download links."""
+    if not ensure_playwright_ready():
+        logger.warning("Playwright not installed; cannot fetch %s", url)
+        return None
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
